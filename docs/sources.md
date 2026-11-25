@@ -8,6 +8,8 @@
   - An introduction to MCP and how it connects AI applications to tools and data sources.
 - [The Big LLM Architecture Comparison](https://magazine.sebastianraschka.com/p/the-big-llm-architecture-comparison)
   - Read section 6 for dense and mixture-of-experts (MoE) models.
+- [Agents Course Hugging Face](https://huggingface.co/learn/agents-course/unit1/introduction?utm_source=chatgpt.com)
+  - Unit 1
 
 ## Local Model Selection
 

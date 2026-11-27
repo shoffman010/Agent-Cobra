@@ -1,0 +1,19 @@
+[project]
+name = "hackathon"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Arunima Chowdhury", email = "chowdhury.arunima@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "ollama>=0.6.3",
+]
+
+[project.scripts]
+hackathon = "hackathon:main"
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"

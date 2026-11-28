@@ -1,0 +1,47 @@
+name: Cobra PR review
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+
+permissions:
+  pull-requests: read
+
+jobs:
+  review:
+    # Use the base workflow and review only the diff. Never execute PR code here.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Fetch PR diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        shell: bash
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/pr.diff"
+
+      - name: Request Cobra review
+        env:
+          COBRA_URL: ${{ secrets.COBRA_URL }}
+          COBRA_TOKEN: ${{ secrets.COBRA_TOKEN }}
+        shell: bash
+        run: |
+          : "${COBRA_URL:?Set the COBRA_URL secret}"
+          : "${COBRA_TOKEN:?Set the COBRA_TOKEN secret}"
+
+          jq -n --rawfile diff "$RUNNER_TEMP/pr.diff" '{diff: $diff}' |
+            curl --silent --fail --proto '=https' --max-time 110 \
+              --header "Authorization: Bearer $COBRA_TOKEN" \
+              --header 'Content-Type: application/json' \
+              --data-binary @- "${COBRA_URL%/}/review" |
+            jq -er '.review | strings | select(length > 0)' >> "$GITHUB_STEP_SUMMARY"

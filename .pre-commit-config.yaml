@@ -1,0 +1,18 @@
+minimum_pre_commit_version: '4.0.0'
+default_install_hook_types: [pre-commit, pre-push]
+
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.0
+    hooks:
+      - id: gitleaks
+        name: Gitleaks (staged changes)
+        stages: [pre-commit]
+      - id: gitleaks
+        alias: gitleaks-history
+        name: Gitleaks (commit history)
+        entry: gitleaks git --redact
+        args: ['--log-opts=--all HEAD --diff-merges=first-parent']
+        stages: [pre-push, manual]
+        pass_filenames: false
+        always_run: true

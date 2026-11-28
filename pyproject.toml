@@ -1,0 +1,19 @@
+[project]
+name = "agent-cobra"
+version = "0.1.0"
+description = "Local Ollama chat and pull request review for Agent Cobra"
+readme = "README.md"
+authors = [
+    { name = "Steven Hoffman", email = "84959518+shoffman010@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "ollama>=0.6.3",
+]
+
+[project.scripts]
+agent-cobra = "agent_cobra.chat:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"

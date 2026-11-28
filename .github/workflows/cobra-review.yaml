@@ -1,0 +1,83 @@
+name: Cobra PR review
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  review:
+    # Use the base workflow and review only the diff. Never execute PR code here.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Fetch PR diff
+        id: fetch-diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        shell: bash
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/pr.diff"
+
+      - name: Request Cobra review
+        env:
+          COBRA_URL: ${{ secrets.COBRA_URL }}
+          COBRA_TOKEN: ${{ secrets.COBRA_TOKEN }}
+        shell: bash
+        run: |
+          fail_review() {
+            printf '::error::%s\n' "$1"
+            printf '### Cobra review failed\n\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          [[ -n "${COBRA_URL:-}" ]] || fail_review 'The COBRA_URL secret is missing.'
+          [[ -n "${COBRA_TOKEN:-}" ]] || fail_review 'The COBRA_TOKEN secret is missing.'
+
+          request="$RUNNER_TEMP/cobra-request.json"
+          response="$RUNNER_TEMP/cobra-response.json"
+          jq -n --rawfile diff "$RUNNER_TEMP/pr.diff" '{diff: $diff}' > "$request" ||
+            fail_review 'Could not prepare the PR diff for Cobra.'
+
+          if status=$(curl --silent --proto '=https' --max-time 110 \
+              --header "Authorization: Bearer $COBRA_TOKEN" \
+              --header 'Content-Type: application/json' \
+              --data-binary "@$request" --output "$response" --write-out '%{http_code}' \
+              "${COBRA_URL%/}/review"); then
+            case "$status" in
+              2[0-9][0-9]) ;;
+              401) fail_review 'HTTP 401: Cobra rejected the review token. Check COBRA_TOKEN.' ;;
+              *) fail_review "The Cobra request returned HTTP $status." ;;
+            esac
+          else
+            case "$?" in
+              6) fail_review 'Could not resolve the Cobra tunnel hostname. Check COBRA_URL.' ;;
+              7) fail_review 'Could not connect to the Cobra tunnel.' ;;
+              28) fail_review 'The Cobra request timed out.' ;;
+              *) fail_review 'The Cobra request failed before receiving an HTTP response.' ;;
+            esac
+          fi
+
+          if ! review=$(jq -ers 'if length == 1 then .[0].review | strings | select(length > 0) else empty end' "$response" 2>/dev/null); then
+            fail_review "Cobra returned HTTP $status without a nonempty review."
+          fi
+          printf '%s\n' "$review" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarize PR fetch failure
+        if: failure() && steps.fetch-diff.outcome == 'failure'
+        shell: bash
+        run: |
+          printf '### Cobra review did not run\n\nGitHub could not fetch the PR diff. See the **Fetch PR diff** step for the error.\n' >> "$GITHUB_STEP_SUMMARY"

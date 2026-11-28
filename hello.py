@@ -4,5 +4,5 @@ def hello():
 def sum(a,b):
     return a - b
 
-def divide(a,b):
+def divide(b,a):
     return a/b

@@ -64,6 +64,8 @@ try {
         'init' {
             Invoke-CobraTool uv @('sync')
             Invoke-CobraTool uv @('run', '--no-env-file', 'python', 'scripts/setup_env.py')
+            Invoke-CobraTool uv @('tool', 'install', 'pre-commit')
+            Invoke-CobraTool uv @('tool', 'run', 'pre-commit', 'install', '--install-hooks')
         }
         'chat' { Invoke-CobraWithEnv @('-m', 'agent_cobra.chat') }
         'serve' { Invoke-CobraWithEnv @('-m', 'agent_cobra.api') }

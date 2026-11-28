@@ -18,6 +18,8 @@ init:
 	$(call ensure_tool,uv)
 	uv sync
 	uv run --no-env-file python scripts/setup_env.py
+	uv tool install pre-commit
+	uv tool run pre-commit install --install-hooks
 
 chat:
 	@$(UV_ENV) python -m agent_cobra.chat

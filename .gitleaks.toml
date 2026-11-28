@@ -3,6 +3,6 @@ useDefault = true
 
 [[rules]]
 id = "agent-cobra-token"
-description = "Agent Cobra review token"
-regex = '''(?i)\bCOBRA_TOKEN["']?\s*[:=]\s*["']?([a-f0-9]{64})\b'''
+description = "Agent Cobra review or chat token"
+regex = '''(?i)\bCOBRA_(?:CHAT_)?TOKEN["']?\s*[:=]\s*["']?([a-f0-9]{64})\b'''
 secretGroup = 1

@@ -42,6 +42,25 @@ long-running services. On Windows, run the commands in PowerShell.
 - A restarted Quick Tunnel gets a new URL. Update `COBRA_URL` and rerun
   the secrets step.
 
+### Team chat through the host
+
+The host generates a separate chat token with
+`uv run --no-env-file python -c 'import secrets; print(secrets.token_hex(32))'`
+and puts it in `COBRA_CHAT_TOKEN` in their local `.env`. Leave
+`COBRA_CHAT_URL` blank on the host for local chat. Restart the review API
+with `make serve` or `.\cobra.ps1 serve`. The same running tunnel serves
+both routes.
+
+Share the tunnel's HTTPS base URL and the chat token privately with your
+teammates. They set `COBRA_CHAT_URL` and `COBRA_CHAT_TOKEN` in their own
+`.env`, then run `make chat` or `.\cobra.ps1 chat`. They can use the
+host's model without running Ollama or the tunnel themselves. When the
+tunnel URL changes, update their `COBRA_CHAT_URL`.
+
+The chat token is for the team. Keep the separate `COBRA_TOKEN` reserved
+for the review workflow. Remove the chat token from the host's `.env`
+and restart the API to turn off remote chat.
+
 ### Secret checks for every contributor
 
 After cloning or pulling this setup for the first time, run `make init`

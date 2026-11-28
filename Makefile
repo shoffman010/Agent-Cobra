@@ -1,6 +1,7 @@
 .PHONY: init chat serve tunnel init-ci
 
-UV_ENV = env -u OLLAMA_BASE_URL -u OLLAMA_MODEL -u COBRA_URL -u COBRA_TOKEN uv run --env-file .env
+UV_ENV = env -u OLLAMA_BASE_URL -u OLLAMA_MODEL -u COBRA_URL -u COBRA_TOKEN \
+	-u COBRA_CHAT_URL -u COBRA_CHAT_TOKEN uv run --env-file .env
 export REPO
 
 define ensure_tool

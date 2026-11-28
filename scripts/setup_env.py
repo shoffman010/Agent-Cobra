@@ -18,6 +18,8 @@ def main() -> None:
             "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
             "OLLAMA_MODEL": "qwen3-coder:30b",
             "COBRA_URL": "",
+            "COBRA_CHAT_URL": "",
+            "COBRA_CHAT_TOKEN": "",
         }
         missing = [f"{key}={value}\n" for key, value in defaults.items() if key not in keys]
         if "COBRA_TOKEN" not in keys:

@@ -39,7 +39,8 @@ function Ensure-CobraTool($Command, $PackageId) {
 
 function Invoke-CobraWithEnv($Arguments) {
     $saved = @{}
-    foreach ($name in @('OLLAMA_BASE_URL', 'OLLAMA_MODEL', 'COBRA_URL', 'COBRA_TOKEN')) {
+    foreach ($name in @('OLLAMA_BASE_URL', 'OLLAMA_MODEL', 'COBRA_URL', 'COBRA_TOKEN',
+                       'COBRA_CHAT_URL', 'COBRA_CHAT_TOKEN')) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
         [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }

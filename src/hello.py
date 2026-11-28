@@ -1,2 +1,2 @@
 def hello():
-    return "Hello PR Guardian!"
+    return "Hello PR Guardian! Hi HI"

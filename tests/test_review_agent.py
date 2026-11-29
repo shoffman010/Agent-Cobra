@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
 from time import monotonic
 from unittest.mock import Mock
 
@@ -19,6 +20,7 @@ from agent_cobra.review.agent import (
 )
 from agent_cobra.review.jobs import JobControl, JobStopped
 from agent_cobra.review.tools import TOOL_SCHEMAS, ReviewTools
+from scripts import request_review
 
 FILES = {
     "src/items.py": "def load_items():\n    return None\n",
@@ -199,7 +201,7 @@ def llm(monkeypatch) -> Mock:
     monkeypatch.delenv("COBRA_CHAT_TOKEN", raising=False)
     monkeypatch.delenv("COBRA_REPO", raising=False)
     client = Mock()
-    monkeypatch.setattr(api, "ollama_client", lambda: client)
+    monkeypatch.setattr(api, "ollama_client", lambda **kwargs: client)
     return client
 
 
@@ -215,7 +217,10 @@ def github_review_payload(**extra):
     }
 
 
-def test_api_uses_the_agent_when_a_snapshot_is_sent(llm, post_json):
+@pytest.mark.parametrize("background", [False, True], ids=["sync", "queued"])
+def test_snapshot_review_preserves_findings_and_tool_trace(
+    llm, post_json, cobra_server, monkeypatch, background,
+):
     review = {
         "review": "load_items now returns None; report.py iterates over it.",
         "inline_findings": [{
@@ -229,10 +234,16 @@ def test_api_uses_the_agent_when_a_snapshot_is_sent(llm, post_json):
         says(json.dumps(review)),
     ]
 
-    status, body = post_json("/review", TOKEN, github_review_payload(snapshot={"files": FILES}))
+    payload = github_review_payload(snapshot={"files": FILES})
+    if background:
+        monkeypatch.setattr(request_review, "sleep", lambda _: Event().wait(0.01))
+        with cobra_server() as port:
+            data = request_review.request_review(f"http://127.0.0.1:{port}", TOKEN, payload)
+    else:
+        status, body = post_json("/review", TOKEN, payload)
+        assert status == 200, body
+        data = json.loads(body)
 
-    assert status == 200, body
-    data = json.loads(body)
     assert data["review"] == review["review"]
     finding = dict(review["inline_findings"][0])
     del finding["line_ref"]

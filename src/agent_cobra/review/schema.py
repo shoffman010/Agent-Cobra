@@ -43,3 +43,41 @@ BASE_FINDING_PROPERTIES = {
         "maxLength": 1000,
     },
 }
+
+
+def finding_schema() -> dict:
+    """Build the JSON Schema for an inline finding."""
+    properties = dict(BASE_FINDING_PROPERTIES)
+    properties["path"] = {"type": "string", "maxLength": 1000}
+    properties["line_ref"] = {
+        "type": "string",
+        "pattern": r"^[LR][1-9][0-9]*$",
+    }
+
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "review": {
+            "type": "string",
+            "maxLength": 5000,
+        },
+        "inline_findings": {
+            "type": "array",
+            "maxItems": 20,
+            "items": finding_schema(),
+        },
+    },
+    "required": [
+        "review",
+        "inline_findings",
+    ],
+    "additionalProperties": False,
+}

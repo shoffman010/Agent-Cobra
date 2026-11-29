@@ -4,6 +4,7 @@ For each changed .py file it collects:
   1. Dependencies: the functions, classes and constants it imports from this repo,
      plus the helpers those use from the same file (up to HELPER_DEPTH levels).
   2. Callers: lines elsewhere in the repo that use the functions/classes the PR changed.
+  3. Still used: lines that use functions/classes (or whole files) the PR deleted.
 
 Usage: python3 -I scripts/extract_dependencies.py BASE HEAD
 """
@@ -166,6 +167,18 @@ def imports_name(head: str, caller: str, target: str, name: str) -> bool:
     return False
 
 
+def users(head: str, path: str, name: str) -> list[str]:
+    """Lines in other files (at `head`) that use `name` imported from the file `path`."""
+    try:
+        hits = git("grep", "-n", "-w", "-e", name, head, "--", "*.py").splitlines()
+    except subprocess.CalledProcessError:
+        return []  # git grep exits 1 when nothing matches
+    hits = [h.removeprefix(f"{head}:") for h in hits]
+    return [h for h in hits
+            if not h.startswith(f"{path}:")
+            and imports_name(head, h.split(":", 1)[0], path, name)][:MAX_CALLERS]
+
+
 def add_callers(base: str, head: str, path: str, tree: ast.Module,
                 callers: dict[str, str]) -> None:
     touched = changed_ranges(base, head, path)
@@ -174,16 +187,26 @@ def add_callers(base: str, head: str, path: str, tree: ast.Module,
             continue
         if not any(node.lineno <= end and node.end_lineno >= start for start, end in touched):
             continue
-        try:
-            hits = git("grep", "-n", "-w", "-e", node.name, head, "--", "*.py").splitlines()
-        except subprocess.CalledProcessError:
-            continue  # git grep exits 1 when nothing matches
-        hits = [h.removeprefix(f"{head}:") for h in hits]
-        hits = [h for h in hits
-                if not h.startswith(f"{path}:")
-                and imports_name(head, h.split(":", 1)[0], path, node.name)][:MAX_CALLERS]
-        if hits:
+        if hits := users(head, path, node.name):
             callers[f"Callers of {node.name} (changed in {path})"] = "\n".join(hits)
+
+
+def add_removed(old_commit: str, head: str, path: str, callers: dict[str, str]) -> None:
+    """Functions/classes the PR deleted (or whose file it deleted) that other code still uses."""
+    old, new = read(old_commit, path), read(head, path)
+    if not old:
+        return  # the file is new in this PR
+    try:
+        old_tree = ast.parse(old)
+        new_names = {n for node in ast.parse(new).body for n in top_level_names(node)} if new else set()
+    except SyntaxError:
+        return
+    where = "deleted file" if new is None else "removed from"
+    for node in old_tree.body:
+        if not isinstance(node, DEFINITIONS) or node.name in new_names:
+            continue  # not a function/class, or it still exists
+        if hits := users(head, path, node.name):
+            callers[f"Still uses {node.name} ({where} {path})"] = "\n".join(hits)
 
 
 # --- main -------------------------------------------------------------------
@@ -191,11 +214,15 @@ def add_callers(base: str, head: str, path: str, tree: ast.Module,
 
 def main() -> None:
     base, head = sys.argv[1], sys.argv[2]
-    changed = set(git("diff", "--name-only", f"{base}...{head}").split())
+    # --no-renames: a moved file shows as deleted + added, so old-path users are still found.
+    changed = set(git("diff", "--name-only", "--no-renames", f"{base}...{head}").split())
+    merge_base = git("merge-base", base, head).strip()  # the "before" version the PR diff uses
 
     found: dict[str, str] = {}
     callers: dict[str, str] = {}
     for path in sorted(changed):
+        if path.endswith(".py"):
+            add_removed(merge_base, head, path, callers)  # deleted code that's still used
         source = read(head, path) if path.endswith(".py") else None
         if not source:
             continue

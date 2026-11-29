@@ -85,7 +85,8 @@ own test workflow remains the entry point for running its code.
 
 Run `make test-review` with the host's HTTPS base URL in `COBRA_URL` and its
 review token in `COBRA_TOKEN` in your local `.env`. The test sends a fixture to
-the host's `/review` endpoint and prints the response. This mode only needs
+the host's `/review` endpoint and prints formatted JSON with the overall
+`review` and `inline_findings`. This mode only needs
 Ollama running on the host. If the host has a repo binding, set the same
 `COBRA_REPO` in the test client's `.env`. Leave `COBRA_URL` blank to test
 against local Ollama.

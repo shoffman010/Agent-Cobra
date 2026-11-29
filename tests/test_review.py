@@ -207,12 +207,16 @@ def test_live_review_uses_local_ollama_without_url(monkeypatch, pr_payload):
 
 @pytest.mark.skipif(os.getenv("COBRA_LIVE_REVIEW") != "1", reason="run with make test-review")
 def test_live_review(pr_payload, post_json):
+    pr_payload = {**pr_payload, "review_format": "github_review"}
     repository = os.getenv("COBRA_REPO", "").strip()
     if repository:
-        pr_payload = {**pr_payload, "repository": repository}
+        pr_payload["repository"] = repository
     status, body = request_live_review(pr_payload, post_json)
 
     assert status == 200, f"Cobra /review returned HTTP {status}: {body}"
-    review = json.loads(body)["review"]
+    response = json.loads(body)
+    assert isinstance(response, dict), "Expected a JSON review object"
+    review = response.get("review")
     assert isinstance(review, str) and review.strip()
-    print(review)
+    assert isinstance(response.get("inline_findings"), list), "Expected inline_findings in the structured review"
+    print(json.dumps(response, indent=2, ensure_ascii=False))

@@ -1,41 +1,57 @@
+"""Validation and normalization of structured LLM review responses."""
+
+from __future__ import annotations
+
 import json
+import logging
+import re
+from collections.abc import Mapping
 
-from .schema import BASE_FINDING_PROPERTIES, CATEGORIES, SEVERITIES, SIDES
+from .diff_parser import LineReferenceMap
+from .schema import BASE_FINDING_PROPERTIES
+
+logger = logging.getLogger(__name__)
+
+_LINE_REF_RE = re.compile(r"^[LR][1-9][0-9]*$")
+_STRING_LIMITS = {
+    "title": 120,
+    "message": 2000,
+    "suggestion": 1000,
+}
+_CATEGORIES = set(BASE_FINDING_PROPERTIES["category"]["enum"])
+_SEVERITIES = set(BASE_FINDING_PROPERTIES["severity"]["enum"])
 
 
-def valid_finding(
+def _normalize_finding(
     finding: object,
-    inline: bool,
     changed_files: set[str],
-) -> bool:
+    line_references: Mapping[tuple[str, str], tuple[int, str]],
+) -> dict | None:
+    """Validate one LLM finding and convert line_ref to GitHub coordinates."""
     if not isinstance(finding, dict):
-        return False
+        return None
 
-    expected_keys = set(BASE_FINDING_PROPERTIES)
-    if inline:
-        expected_keys.update({"path", "line", "side"})
-
+    expected_keys = set(BASE_FINDING_PROPERTIES) | {"path", "line_ref"}
     if set(finding) != expected_keys:
-        return False
+        return None
 
-    string_limits = {
-        "title": 120,
-        "message": 2000,
-        "suggestion": 1000,
-    }
-    for key, max_length in string_limits.items():
+    for key, maximum in _STRING_LIMITS.items():
         value = finding.get(key)
-        if not isinstance(value, str) or len(value) > max_length:
-            return False
+        if not isinstance(value, str) or len(value) > maximum:
+            return None
 
     if not finding["title"].strip() or not finding["message"].strip():
-        return False
+        return None
 
-    if finding.get("category") not in CATEGORIES:
-        return False
+    # Check the type first: unhashable values (lists, dicts) would raise
+    # TypeError on set membership and abort the whole review.
+    category = finding.get("category")
+    if not isinstance(category, str) or category not in _CATEGORIES:
+        return None
 
-    if finding.get("severity") not in SEVERITIES:
-        return False
+    severity = finding.get("severity")
+    if not isinstance(severity, str) or severity not in _SEVERITIES:
+        return None
 
     confidence = finding.get("confidence")
     if (
@@ -43,30 +59,47 @@ def valid_finding(
         or not isinstance(confidence, (int, float))
         or not 0 <= confidence <= 1
     ):
-        return False
+        return None
 
-    if inline:
-        path = finding.get("path")
-        if (
-            not isinstance(path, str)
-            or not path
-            or len(path) > 1000
-            or path not in changed_files
-        ):
-            return False
+    path = finding.get("path")
+    if (
+        not isinstance(path, str)
+        or not path
+        or len(path) > 1000
+        or path not in changed_files
+    ):
+        return None
 
-        line = finding.get("line")
-        if isinstance(line, bool) or not isinstance(line, int) or line < 1:
-            return False
+    line_ref = finding.get("line_ref")
+    if not isinstance(line_ref, str) or not _LINE_REF_RE.fullmatch(line_ref):
+        return None
 
-        if finding.get("side") not in SIDES:
-            return False
+    coordinates = line_references.get((path, line_ref))
+    if coordinates is None:
+        return None
 
-    return True
+    line, side = coordinates
+    if type(line) is not int or line < 1 or side not in {"LEFT", "RIGHT"}:
+        return None
+
+    normalized = dict(finding)
+    normalized.pop("line_ref")
+    normalized["line"] = line
+    normalized["side"] = side
+    return normalized
 
 
-def parse_review(content: str, changed_files: set[str]) -> dict | None:
-    """Parse and validate the structured review returned by Ollama."""
+def parse_review(
+    content: str,
+    changed_files: set[str],
+    line_references: Mapping[tuple[str, str], tuple[int, str]],
+) -> dict | None:
+    """Parse LLM JSON, drop invalid inline findings, and normalize valid ones.
+
+    An invalid top-level response is rejected. An invalid individual finding is
+    skipped so that a useful overall review is not lost just because the model
+    referenced a line that is not present in the diff.
+    """
     try:
         review = json.loads(content)
     except (json.JSONDecodeError, RecursionError):
@@ -75,13 +108,11 @@ def parse_review(content: str, changed_files: set[str]) -> dict | None:
     if not isinstance(review, dict):
         return None
 
-    expected_keys = {"review", "inline_findings"}
-
-    if set(review) != expected_keys:
+    if set(review) != {"review", "inline_findings"}:
         return None
 
     review_text = review.get("review")
-    inline_findings = review.get("inline_findings")
+    findings = review.get("inline_findings")
 
     if (
         not isinstance(review_text, str)
@@ -90,16 +121,36 @@ def parse_review(content: str, changed_files: set[str]) -> dict | None:
     ):
         return None
 
-    if not isinstance(inline_findings, list) or len(inline_findings) > 20:
+    if not isinstance(findings, list) or len(findings) > 20:
         return None
 
-    # Drop individual invalid findings (e.g. hallucinated paths) instead of
-    # rejecting the whole review, so a valid overall review is still returned.
-    review["inline_findings"] = [
-        finding
-        for finding in inline_findings
-        if valid_finding(finding, inline=True, changed_files=changed_files)
-    ]
+    valid_findings: list[dict] = []
+    seen_coordinates: set[tuple[str, int, str]] = set()
 
-    return review
+    for index, finding in enumerate(findings):
+        normalized = _normalize_finding(finding, changed_files, line_references)
+        if normalized is None:
+            logger.warning("Skipping invalid inline finding at index %d", index)
+            continue
 
+        coordinate = (
+            normalized["path"],
+            normalized["line"],
+            normalized["side"],
+        )
+        if coordinate in seen_coordinates:
+            logger.warning(
+                "Skipping duplicate inline finding for %s at %s %d",
+                coordinate[0],
+                coordinate[2],
+                coordinate[1],
+            )
+            continue
+
+        seen_coordinates.add(coordinate)
+        valid_findings.append(normalized)
+
+    return {
+        "review": review_text,
+        "inline_findings": valid_findings,
+    }

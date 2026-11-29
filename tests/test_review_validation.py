@@ -1,104 +1,125 @@
-from __future__ import annotations
-
 import json
-import sys
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
-from agent_cobra.review.validation import parse_review, valid_finding  # noqa: E402
-
-CHANGED_FILES = {"hello.py"}
-
-
-def finding(**overrides):
-    data = {
-        "path": "hello.py",
-        "line": 5,
-        "side": "RIGHT",
-        "title": "Incorrect sum implementation",
-        "category": "bug",
-        "severity": "high",
-        "confidence": 0.9,
-        "message": "The function subtracts instead of adding.",
-        "suggestion": "Use a + b.",
-    }
-    data.update(overrides)
-    return data
-
-
-def review_json(findings=None, **extra):
-    data = {"review": "Overall review", "inline_findings": findings or []}
-    data.update(extra)
-    return json.dumps(data)
+from agent_cobra.review.validation import parse_review
 
 
 class ParseReviewTests(unittest.TestCase):
-    def test_accepts_valid_review(self):
-        review = parse_review(review_json([finding()]), CHANGED_FILES)
-        self.assertIsNotNone(review)
-        self.assertEqual(review["review"], "Overall review")
-        self.assertEqual(len(review["inline_findings"]), 1)
+    def setUp(self):
+        self.changed_files = {"hello.py"}
+        self.line_references = {
+            ("hello.py", "R2"): (2, "RIGHT"),
+            ("hello.py", "L2"): (2, "LEFT"),
+        }
 
-    def test_accepts_review_without_findings(self):
-        review = parse_review(review_json(), set())
-        self.assertEqual(review, {"review": "Overall review", "inline_findings": []})
+    @staticmethod
+    def finding(**overrides):
+        finding = {
+            "path": "hello.py",
+            "line_ref": "R2",
+            "title": "Incorrect implementation of sum",
+            "category": "bug",
+            "severity": "high",
+            "confidence": 0.99,
+            "message": "The function subtracts instead of adding.",
+            "suggestion": "Replace a - b with a + b.",
+        }
+        finding.update(overrides)
+        return finding
 
-    def test_rejects_invalid_json(self):
-        self.assertIsNone(parse_review("not json", CHANGED_FILES))
-
-    def test_rejects_non_object(self):
-        self.assertIsNone(parse_review("[]", CHANGED_FILES))
-
-    def test_rejects_extra_top_level_keys(self):
-        self.assertIsNone(parse_review(review_json(extra="x"), CHANGED_FILES))
-
-    def test_rejects_empty_review_text(self):
-        data = json.dumps({"review": "   ", "inline_findings": []})
-        self.assertIsNone(parse_review(data, CHANGED_FILES))
-
-    def test_rejects_too_many_findings(self):
-        self.assertIsNone(parse_review(review_json([finding()] * 21), CHANGED_FILES))
-
-    def test_drops_finding_with_unknown_path_but_keeps_review(self):
-        review = parse_review(
-            review_json([finding(path="other.py"), finding()]),
-            CHANGED_FILES,
+    def parse(self, findings):
+        content = json.dumps(
+            {
+                "review": "The PR contains a logic regression.",
+                "inline_findings": findings,
+            }
         )
-        self.assertIsNotNone(review)
-        self.assertEqual([f["path"] for f in review["inline_findings"]], ["hello.py"])
+        return parse_review(content, self.changed_files, self.line_references)
 
+    def test_right_reference_is_converted_to_github_coordinates(self):
+        result = self.parse([self.finding()])
 
-class ValidFindingTests(unittest.TestCase):
-    def test_valid_inline_finding(self):
-        self.assertTrue(valid_finding(finding(), inline=True, changed_files=CHANGED_FILES))
+        self.assertIsNotNone(result)
+        finding = result["inline_findings"][0]
+        self.assertEqual(finding["line"], 2)
+        self.assertEqual(finding["side"], "RIGHT")
+        self.assertNotIn("line_ref", finding)
 
-    def test_rejects_bool_confidence(self):
-        self.assertFalse(
-            valid_finding(finding(confidence=True), inline=True, changed_files=CHANGED_FILES)
+    def test_left_reference_is_converted_to_left_side(self):
+        result = self.parse([self.finding(line_ref="L2")])
+
+        self.assertEqual(result["inline_findings"][0]["line"], 2)
+        self.assertEqual(result["inline_findings"][0]["side"], "LEFT")
+
+    def test_unknown_line_reference_is_skipped_but_review_is_preserved(self):
+        result = self.parse([self.finding(line_ref="R99")])
+
+        self.assertEqual(result["review"], "The PR contains a logic regression.")
+        self.assertEqual(result["inline_findings"], [])
+
+    def test_file_not_in_changed_files_is_skipped(self):
+        result = self.parse([self.finding(path="secret.py")])
+
+        self.assertEqual(result["inline_findings"], [])
+
+    def test_duplicate_coordinates_are_deduplicated(self):
+        result = self.parse(
+            [self.finding(), self.finding(title="Duplicate finding")]
         )
 
-    def test_rejects_bool_line(self):
-        self.assertFalse(
-            valid_finding(finding(line=True), inline=True, changed_files=CHANGED_FILES)
+        self.assertEqual(len(result["inline_findings"]), 1)
+
+    def test_invalid_top_level_response_is_rejected(self):
+        content = json.dumps(
+            {
+                "review": "Review text.",
+                "inline_findings": [],
+                "unexpected": True,
+            }
         )
 
-    def test_rejects_unknown_side(self):
-        self.assertFalse(
-            valid_finding(finding(side="BOTH"), inline=True, changed_files=CHANGED_FILES)
+        result = parse_review(content, self.changed_files, self.line_references)
+
+        self.assertIsNone(result)
+
+    def test_review_without_findings_is_accepted(self):
+        self.assertEqual(
+            self.parse([]),
+            {"review": "The PR contains a logic regression.", "inline_findings": []},
         )
 
-    def test_rejects_unhashable_category(self):
-        self.assertFalse(
-            valid_finding(finding(category=["bug"]), inline=True, changed_files=CHANGED_FILES)
-        )
+    def test_invalid_json_is_rejected(self):
+        self.assertIsNone(parse_review("not json", self.changed_files, self.line_references))
 
-    def test_rejects_missing_field(self):
-        data = finding()
-        del data["suggestion"]
-        self.assertFalse(valid_finding(data, inline=True, changed_files=CHANGED_FILES))
+    def test_non_object_is_rejected(self):
+        self.assertIsNone(parse_review("[]", self.changed_files, self.line_references))
+
+    def test_empty_review_text_is_rejected(self):
+        content = json.dumps({"review": "   ", "inline_findings": []})
+        self.assertIsNone(parse_review(content, self.changed_files, self.line_references))
+
+    def test_too_many_findings_are_rejected(self):
+        self.assertIsNone(self.parse([self.finding()] * 21))
+
+    def test_invalid_findings_are_skipped(self):
+        missing_field = self.finding()
+        del missing_field["suggestion"]
+        invalid = [
+            self.finding(confidence=True),
+            self.finding(category=["bug"]),
+            self.finding(severity={"high": 1}),
+            self.finding(line_ref=["R2"]),
+            self.finding(line_ref="C2"),
+            self.finding(path=["hello.py"]),
+            missing_field,
+            "not a finding",
+        ]
+
+        for finding in invalid:
+            with self.subTest(finding=finding):
+                result = self.parse([finding])
+                self.assertIsNotNone(result)
+                self.assertEqual(result["inline_findings"], [])
 
 
 if __name__ == "__main__":

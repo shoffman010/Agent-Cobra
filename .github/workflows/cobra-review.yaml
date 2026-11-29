@@ -56,7 +56,41 @@ jobs:
           HEAD_SHA=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
           python3 -I scripts/extract_dependencies.py "$BASE_SHA" "$HEAD_SHA" \
             > "$RUNNER_TEMP/dependencies.md"
-    
+
+      - name: Show content sent to the LLM
+        shell: bash
+        run: |
+          # Stop GitHub from treating "::command" lines inside PR content as workflow commands.
+          stop_token="$(openssl rand -hex 16)"
+          echo "::stop-commands::$stop_token"
+          echo "===== DIFF ($(wc -c < "$RUNNER_TEMP/pr.diff") chars) ====="
+          cat "$RUNNER_TEMP/pr.diff"
+          echo
+          echo "===== DEPENDENCIES ($(wc -c < "$RUNNER_TEMP/dependencies.md") chars) ====="
+          if [ -s "$RUNNER_TEMP/dependencies.md" ]; then cat "$RUNNER_TEMP/dependencies.md"; else echo "(none)"; fi
+          echo "::$stop_token::"
+
+          {
+            echo "## Content sent to the LLM"
+            echo
+            echo "<details><summary>Diff ($(wc -c < "$RUNNER_TEMP/pr.diff") chars)</summary>"
+            echo
+            echo '````diff'
+            cat "$RUNNER_TEMP/pr.diff"
+            echo '````'
+            echo
+            echo "</details>"
+            echo
+            echo "<details><summary>Dependency code ($(wc -c < "$RUNNER_TEMP/dependencies.md") chars)</summary>"
+            echo
+            if [ -s "$RUNNER_TEMP/dependencies.md" ]; then cat "$RUNNER_TEMP/dependencies.md"; else echo "(none)"; fi
+            echo
+            echo "</details>"
+            echo
+            echo "## Cobra review"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Request Cobra review
         env:
           COBRA_URL: ${{ secrets.COBRA_URL }}

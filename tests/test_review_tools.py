@@ -182,3 +182,87 @@ def test_parse_snapshot_accepts_valid_files():
 def test_parse_snapshot_rejects_bad_input(snapshot):
     with pytest.raises(ValueError):
         parse_snapshot(snapshot)
+
+
+# --- find_tests ------------------------------------------------------------------------
+
+TEST_FILES = {
+    "src/pkg/__init__.py": "",
+    "src/pkg/items.py": "def load_items():\n    return []\n\ndef unused():\n    return 1\n",
+    "src/pkg/report.py": "from .items import load_items\n",
+    "tests/conftest.py": "from pkg.items import load_items\n\ndef fixture():\n    load_items()\n",
+    "tests/test_items.py": (
+        "from pkg.items import load_items\n"
+        "\n"
+        "def test_empty():\n"
+        "    assert load_items() == []\n"
+        "\n"
+        "def test_other():\n"
+        "    assert True\n"
+    ),
+    "tests/test_report_module.py": (
+        "import unittest\n"
+        "from pkg import items\n"
+        "\n"
+        "class ReportTests(unittest.TestCase):\n"
+        "    def test_uses_attribute(self):\n"
+        "        self.assertEqual(items.load_items(), [])\n"
+    ),
+    "tests/test_unrelated.py": "def test_nothing():\n    assert 1\n",
+}
+
+
+@pytest.fixture
+def test_tools() -> ReviewTools:
+    return ReviewTools(dict(TEST_FILES))
+
+
+def test_find_tests_by_symbol_finds_name_and_attribute_uses(test_tools):
+    assert test_tools.run("find_tests", {"symbol": "load_items"}).splitlines() == [
+        "tests/test_items.py:3: test_empty",
+        "tests/test_report_module.py:5: test_uses_attribute",
+    ]
+
+
+def test_find_tests_by_symbol_ignores_conftest_and_non_tests(test_tools):
+    out = test_tools.run("find_tests", {"symbol": "load_items"})
+    assert "conftest" not in out
+    assert "test_other" not in out
+    assert "src/pkg/report.py" not in out
+
+
+def test_find_tests_by_symbol_reports_untested_code(test_tools):
+    assert test_tools.run("find_tests", {"symbol": "unused"}) == "No tests use unused."
+
+
+def test_find_tests_by_path_finds_importing_and_named_test_files(test_tools):
+    assert test_tools.run("find_tests", {"path": "src/pkg/items.py"}).splitlines() == [
+        "tests/test_items.py: 2 tests: test_empty (line 3), test_other (line 6)",
+        "tests/test_report_module.py: 1 tests: test_uses_attribute (line 5)",
+    ]
+
+
+def test_find_tests_by_path_for_a_package_init(test_tools):
+    out = test_tools.run("find_tests", {"path": "src/pkg/__init__.py"})
+    assert "tests/test_report_module.py" in out  # from pkg import items
+
+
+def test_find_tests_by_path_reports_missing_tests(test_tools):
+    assert test_tools.run("find_tests", {"path": "src/pkg/report.py"}) == (
+        "No test file imports or is named after report."
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({}, "exactly one"),
+        ({"symbol": "load_items", "path": "src/pkg/items.py"}, "exactly one"),
+        ({"symbol": "load_items()"}, "plain Python name"),
+        ({"path": "README.md"}, "Python file"),
+        ({"path": ""}, "'path'"),
+    ],
+)
+def test_find_tests_rejects_bad_requests(test_tools, arguments, message):
+    with pytest.raises(ToolError, match=message):
+        test_tools.run("find_tests", arguments)

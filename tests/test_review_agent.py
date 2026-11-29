@@ -137,12 +137,17 @@ def test_round_limit_forces_a_final_answer_without_tools():
 
 def test_tool_call_budget_is_enforced():
     client = model(
-        asks(*[call("list_files", {})] * 3),
+        asks(
+            call("list_files", {}),
+            call("list_files", {"directory": "src"}),
+            call("get_definition", {"symbol": "load_items"}),
+        ),
         says("final"),
     )
 
     _, trace = run_agent_review(client, "m", MESSAGES, tools(), limits=AgentLimits(max_tool_calls=2))
 
+    assert [t["status"] for t in trace] == ["ok", "ok", "skipped"]
     assert [t["ok"] for t in trace] == [True, True, False]
     assert tool_messages(client.chat.call_args_list[-1])[-1].content == "Tool budget used up. No result."
     assert "tools" not in client.chat.call_args_list[-1].kwargs  # budget spent: final answer only
@@ -234,7 +239,8 @@ def test_api_uses_the_agent_when_a_snapshot_is_sent(llm, post_json):
     assert data["inline_findings"] == review["inline_findings"]
     assert data["agent_trace"] == [{
         "round": 1, "tool": "find_callers", "arguments": '{"symbol": "load_items"}',
-        "ok": True, "result_chars": len("src/report.py:3: for item in load_items():"),
+        "ok": True, "status": "ok",
+        "result_chars": len("src/report.py:3: for item in load_items():"),
     }]
 
 
@@ -359,3 +365,80 @@ def test_api_says_when_a_review_runs_without_the_agent(llm, post_json, capsys):
 
     assert status == 200
     assert "[review] no snapshot in request: single model call, no agent" in capsys.readouterr().out
+
+
+# --- repeated tool calls ------------------------------------------------------------
+
+
+def test_repeated_call_is_not_run_again():
+    client = model(
+        asks(call("find_callers", {"symbol": "load_items"})),
+        asks(call("find_callers", {"symbol": "load_items"})),
+        says("done"),
+    )
+    spy = tools()
+    spy.run = Mock(wraps=spy.run)
+
+    _, trace = run_agent_review(client, "m", MESSAGES, spy)
+
+    spy.run.assert_called_once()  # the second, identical request never reached the tool
+    assert [t["status"] for t in trace] == ["ok", "repeated"]
+    assert trace[1]["ok"] is False
+    note = tool_messages(client.chat.call_args_list[2])[-1].content
+    assert note == (
+        "Repeated request: you already called find_callers with these arguments "
+        "in round 1. Use that result or try a different request."
+    )
+
+
+def test_repeat_in_the_same_round_is_caught():
+    client = model(
+        asks(call("list_files", {}), call("list_files", {})),
+        says("done"),
+    )
+    _, trace = run_agent_review(client, "m", MESSAGES, tools())
+    assert [t["status"] for t in trace] == ["ok", "repeated"]
+
+
+def test_argument_order_does_not_hide_a_repeat():
+    client = model(
+        asks(call("read_file", {"path": "src/report.py", "start_line": 1})),
+        asks(call("read_file", {"start_line": 1, "path": "src/report.py"})),
+        says("done"),
+    )
+    _, trace = run_agent_review(client, "m", MESSAGES, tools())
+    assert [t["status"] for t in trace] == ["ok", "repeated"]
+
+
+def test_different_arguments_are_not_a_repeat():
+    client = model(
+        asks(call("read_file", {"path": "src/report.py", "start_line": 1})),
+        asks(call("read_file", {"path": "src/report.py", "start_line": 3})),
+        says("done"),
+    )
+    _, trace = run_agent_review(client, "m", MESSAGES, tools())
+    assert [t["status"] for t in trace] == ["ok", "ok"]
+
+
+def test_repeats_still_use_budget_so_a_stuck_model_stops():
+    stuck = asks(call("list_files", {}))
+    client = model(stuck, stuck, stuck, says("final"))  # 3 rounds use the budget, then final
+
+    answer, trace = run_agent_review(
+        client, "m", MESSAGES, tools(), limits=AgentLimits(max_tool_calls=3)
+    )
+
+    assert answer.content == "final"
+    assert [t["status"] for t in trace] == ["ok", "repeated", "repeated"]
+    assert "tools" not in client.chat.call_args_list[-1].kwargs  # forced final answer
+
+
+def test_repeat_is_shown_in_the_step_log():
+    steps = []
+    client = model(
+        asks(call("list_files", {})),
+        asks(call("list_files", {})),
+        says("done"),
+    )
+    run_agent_review(client, "m", MESSAGES, tools(), on_step=steps.append, clock=lambda: 0.0)
+    assert any(step.startswith("round 2: list_files {} -> repeated") for step in steps)

@@ -17,6 +17,7 @@ MAX_GREP_HITS = 50
 MAX_LIST_FILES = 300
 MAX_DEFINITIONS = 3
 MAX_CALLERS = 20
+MAX_TESTS = 20
 
 
 def _schema(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -84,8 +85,36 @@ TOOL_SCHEMAS = [
         {"path": _PATH},
         ["path"],
     ),
+    _schema(
+        "find_tests",
+        "Find Python tests that cover a function/class (symbol) or a source file (path). "
+        "Give exactly one of symbol or path. Use it to check whether a change is tested.",
+        {"symbol": _SYMBOL, "path": _PATH},
+        [],
+    ),
 ]
 TOOL_NAMES = {schema["function"]["name"] for schema in TOOL_SCHEMAS}
+
+
+def _test_functions(tree: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """pytest/unittest-style tests: functions or methods whose name starts with test."""
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
+    tests = [n for n in ast.walk(tree) if isinstance(n, kinds) and n.name.startswith("test")]
+    return sorted(tests, key=lambda node: node.lineno)
+
+
+def _imports_module(tree: ast.Module, module: str) -> bool:
+    """Does the file import `module` (e.g. 'items' from 'pkg.items' or 'from pkg import items')?"""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name.split(".")[-1] == module for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[-1] == module:
+                return True  # from pkg.items import x
+            if any(alias.name == module for alias in node.names):
+                return True  # from pkg import items
+    return False
 
 
 class ToolError(ValueError):
@@ -253,7 +282,55 @@ class ReviewTools:
                 return "diff --git " + section
         return f"{path} is not changed in this PR."
 
+    def _find_tests(self, arguments: Mapping) -> str:
+        has_symbol, has_path = "symbol" in arguments, "path" in arguments
+        if has_symbol == has_path:
+            raise ToolError("Give exactly one of 'symbol' or 'path'.")
+        if has_symbol:
+            return self._tests_using_symbol(_symbol(arguments))
+        return self._tests_for_file(_string(arguments, "path", required=True, limit=500))
+
+    def _tests_using_symbol(self, symbol: str) -> str:
+        """Test functions whose body refers to `symbol` (as a name or an attribute)."""
+        hits = []
+        for path, tree in self._test_trees():
+            for test in _test_functions(tree):
+                if any(
+                    (isinstance(node, ast.Name) and node.id == symbol)
+                    or (isinstance(node, ast.Attribute) and node.attr == symbol)
+                    for node in ast.walk(test)
+                ):
+                    hits.append(f"{path}:{test.lineno}: {test.name}")
+        if not hits:
+            return f"No tests use {symbol}."
+        more = f"\n[{len(hits) - MAX_TESTS} more tests not shown]" if len(hits) > MAX_TESTS else ""
+        return "\n".join(hits[:MAX_TESTS]) + more
+
+    def _tests_for_file(self, path: str) -> str:
+        """Test files that import the module in `path`, or are named after it."""
+        if not path.endswith(".py"):
+            raise ToolError("'path' must be a Python file such as src/pkg/items.py.")
+        module = path.rsplit("/", 1)[-1].removesuffix(".py")
+        if module == "__init__":  # a package: tests import the package name
+            module = path.rsplit("/", 2)[-2] if path.count("/") else module
+        found = []
+        for test_path, tree in self._test_trees():
+            name = test_path.rsplit("/", 1)[-1]
+            named_after = name in (f"test_{module}.py", f"{module}_test.py")
+            if named_after or _imports_module(tree, module):
+                tests = [f"{t.name} (line {t.lineno})" for t in _test_functions(tree)]
+                listed = ", ".join(tests[:10]) + (f", … {len(tests) - 10} more" if len(tests) > 10 else "")
+                found.append(f"{test_path}: {len(tests)} tests: {listed or 'none'}")
+        return "\n".join(found) or f"No test file imports or is named after {module}."
+
     # --- helpers ------------------------------------------------------------
+
+    def _test_trees(self):
+        for path, tree in self._python_trees():
+            name = path.rsplit("/", 1)[-1]
+            in_test_dir = any(part in ("tests", "test") for part in path.split("/")[:-1])
+            if name.startswith("test_") or name.endswith("_test.py") or (in_test_dir and name != "conftest.py"):
+                yield path, tree
 
     def _existing_path(self, arguments: Mapping) -> str:
         path = _string(arguments, "path", required=True, limit=500)

@@ -62,6 +62,7 @@ def cobra_server(monkeypatch):
 
         with monkeypatch.context() as setup:
             setup.setattr(api, "HTTPServer", ephemeral)
+            setup.setattr(api, "print", Mock(), raising=False)
             with ThreadPoolExecutor(max_workers=1) as executor:
                 task = executor.submit(api.main)
                 server = servers.get(timeout=5)

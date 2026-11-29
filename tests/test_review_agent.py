@@ -292,11 +292,13 @@ def test_build_snapshot_reads_text_files_from_a_commit(tmp_path):
 
 
 def test_agent_cancellation_blocks_tool_returned_by_inflight_model():
+    print("\nTool loop | cancel before executing a requested lookup")
     control = JobControl(monotonic() + 60)
     tools = Mock(spec=ReviewTools)
 
     def cancel_then_return_tool(**kwargs):
         control.cancelled.set()
+        print("  Cancellation arrives during inference; the model returns a lookup request.")
         return asks(call("find_callers", {"symbol": "load_items"}))
 
     client = Mock()
@@ -306,3 +308,4 @@ def test_agent_cancellation_blocks_tool_returned_by_inflight_model():
 
     tools.run.assert_not_called()
     client.chat.assert_called_once()
+    print("  Model calls: 1 | Tool calls executed: 0")

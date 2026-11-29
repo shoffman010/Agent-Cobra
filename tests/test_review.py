@@ -148,7 +148,10 @@ def request_live_review(pr_payload, post_json):
 
     remote_url = os.getenv("COBRA_URL", "").strip()
     if remote_url:
-        result = request_review.request_review(remote_url, token, pr_payload)
+        try:
+            result = request_review.request_review(remote_url, token, pr_payload)
+        except ValueError as error:
+            pytest.fail(str(error), pytrace=False)
         return 200, json.dumps(result)
 
     assert os.getenv("OLLAMA_BASE_URL"), "Set OLLAMA_BASE_URL in .env for a local review"

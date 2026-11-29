@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 from collections.abc import Callable
@@ -12,7 +13,7 @@ from ollama import Client, Message, ResponseError
 
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
 from .review.diff_parser import LineReferenceMap, annotate_diff
-from .review.jobs import ReviewFailure, ReviewJobs
+from .review.jobs import JobControl, ReviewFailure, ReviewJobs
 from .review.schema import BASE_FINDING_PROPERTIES
 from .review.validation import parse_review
 
@@ -146,27 +147,26 @@ def run_review(
     *,
     find_callers: Callable[[str], str | None] | None = None,
     output_schema: dict | None = None,
+    control: JobControl | None = None,
 ) -> Message:
     options = {"num_ctx": 32_768}
     if output_schema is not None:
         options.update(temperature=0, num_predict=4096)
 
-    if find_callers is None:
-        return client.chat(
-            model=model,
-            messages=messages,
-            options=options,
-            format=output_schema,
+    def call_model(history, **kwargs) -> Message:
+        if control is not None:
+            control.check()
+        reply = client.chat(
+            model=model, messages=history, options=options, format=output_schema, **kwargs
         ).message
+        if control is not None:
+            control.check()
+        return reply
 
-    answer = client.chat(
-        model=model,
-        messages=messages,
-        tools=[FIND_CALLERS_TOOL],
-        options=options,
-        format=output_schema,
-    ).message
+    if find_callers is None:
+        return call_model(messages)
 
+    answer = call_model(messages, tools=[FIND_CALLERS_TOOL])
     if not answer.tool_calls:
         return answer
     if len(answer.tool_calls) > 3:
@@ -174,6 +174,8 @@ def run_review(
 
     history: list[Message | dict[str, str]] = [*messages, answer]
     for call in answer.tool_calls:
+        if control is not None:
+            control.check()
         name = call.function.name
         arguments = call.function.arguments
         symbol = arguments.get("symbol")
@@ -193,13 +195,7 @@ def run_review(
 
         history.append(Message(role="tool", tool_name=name, content=result))
 
-    final = client.chat(
-        model=model,
-        messages=history,
-        options=options,
-        format=output_schema,
-    ).message
-
+    final = call_model(history)
     if final.tool_calls:
         raise ValueError("Review requested a tool after the tool round ended")
 
@@ -277,10 +273,11 @@ def structured_review_prompt(
 
 def model_response(
     client, model, messages, *, field, output_schema, changed_files, line_references,
+    control=None,
 ) -> dict:
     try:
         if field == "review":
-            answer = run_review(client, model, messages, output_schema=output_schema)
+            answer = run_review(client, model, messages, output_schema=output_schema, control=control)
         else:
             answer = run_chat(client, model, messages)
     except (ConnectionError, HTTPError, ResponseError, ValueError):
@@ -349,6 +346,20 @@ def main() -> None:
                 self.send_error(404, "Unknown or expired review job")
                 return
             self.send_json(200, result)
+
+        def do_DELETE(self) -> None:
+            match = JOB_PATH.fullmatch(self.path)
+            if match is None:
+                self.send_error(404)
+                return
+            if not self.authorized(review_auth):
+                return
+            state = jobs.cancel(match[1])
+            if state is None:
+                self.send_error(404, "Unknown or expired review job")
+                return
+            status = {"cancelled": 200, "cancelling": 202}.get(state, 409)
+            self.send_json(status, {"status": state})
 
         def do_POST(self) -> None:
             if self.path not in expected:
@@ -459,21 +470,27 @@ def main() -> None:
 
                 field = "review"
 
-            def complete(model_client) -> dict:
+            def complete(model_client, control=None) -> dict:
                 return model_response(
                     model_client, model, messages, field=field,
                     output_schema=output_schema, changed_files=changed_files,
-                    line_references=line_references,
+                    line_references=line_references, control=control,
                 )
 
             if self.path == REVIEW_JOBS_PATH:
-                def background_review() -> dict:
-                    with inference_lock:
-                        background_client = ollama_client(timeout=JOB_MODEL_TIMEOUT)
+                def background_review(control: JobControl) -> dict:
+                    while not inference_lock.acquire(timeout=min(0.25, control.remaining())):
+                        continue
+                    try:
+                        background_client = ollama_client(
+                            timeout=min(JOB_MODEL_TIMEOUT, control.remaining())
+                        )
                         try:
-                            return complete(background_client)
+                            return complete(background_client, control)
                         finally:
                             background_client.close()
+                    finally:
+                        inference_lock.release()
 
                 job_id = jobs.submit(background_review)
                 if job_id is None:
@@ -506,4 +523,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(format="%(asctime)s %(message)s")
+    logging.getLogger("agent_cobra.review.jobs").setLevel(logging.INFO)
     main()

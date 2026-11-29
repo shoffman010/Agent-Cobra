@@ -110,13 +110,35 @@ with read-only permissions. Cobra can independently review the same PR.
 The workflow and `make review-local` submit to `POST /review/jobs`, then poll
 `GET /review/jobs/<job_id>` with the same review token. A submission returns
 HTTP 202 after validation. Cobra runs one review at a time and can queue one
-additional review. The host retains job results in memory for up to 15 minutes
-from submission. Restarting `make serve` clears them.
+additional review. A full queue returns HTTP 503. Terminal job records stay
+queryable for 15 minutes in memory and are cleared on restart.
 
-Each HTTP request has its own 15-second connection and response timeouts.
-The client stops polling after 12 minutes, and the GitHub Actions job has a
-15-minute deadline. Ollama has a separate four-minute timeout per background
-model call. A full queue returns HTTP 503.
+Each tunnel request has a 15-second network timeout. Reviews expire 10 minutes
+after submission, including time in the queue. Ollama calls have an I/O timeout
+of up to four minutes. The client polls for up to 12 minutes, and the GitHub
+Actions job has a 15-minute deadline.
+
+#### Cancel a review
+
+Copy the job ID from the **Request Cobra review** step in GitHub Actions or
+from the JSON submission response. With the review token and host URL in
+`.env`, run:
+
+```bash
+uv run --env-file .env python scripts/request_review.py --cancel JOB_ID
+```
+
+The same review token authenticates `DELETE /review/jobs/<job_id>`. A queued
+job becomes `cancelled` immediately and frees its slot. A running job becomes
+`cancelling` immediately. Cobra stops at its next checkpoint and discards any
+late result. An Ollama request already in progress may continue until it
+returns or times out. The polling client stops without a review for cancelled
+or expired jobs. After a result has been committed, cancellation returns HTTP
+409. Cancel while the job is queued or running to block the result from
+reaching the publisher.
+
+The Cobra server logs each job's ID and state transitions to stderr. These
+lifecycle logs omit PR contents, model replies, and credentials.
 
 Restart the host with the new server before enabling the updated workflow.
 The current tunnel URL and credentials can be reused. If the workflow is
@@ -127,7 +149,7 @@ installed in another repo, update its workflow and copy
 
 Run `make test-review` with the host's HTTPS base URL in `COBRA_URL` and its
 review token in `COBRA_TOKEN` in your local `.env`. The test sends a fixture to
-the host's `/review` endpoint and prints formatted JSON with the overall
+the host's background review endpoint and prints formatted JSON with the overall
 `review` and `inline_findings`. This mode only needs
 Ollama running on the host. If the host has a repo binding, set the same
 `COBRA_REPO` in the test client's `.env`. Leave `COBRA_URL` blank to test

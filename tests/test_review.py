@@ -1,5 +1,6 @@
 import json
 import os
+from time import monotonic
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -7,6 +8,7 @@ import pytest
 from ollama import ChatResponse, Message
 
 from agent_cobra import api
+from agent_cobra.review.jobs import JobControl, JobStopped
 from scripts import request_review
 
 
@@ -75,6 +77,26 @@ def test_review_uses_caller_evidence(pr_payload):
     ]
     assert "tools" not in second.kwargs
     assert first.kwargs["options"] == second.kwargs["options"] == {"num_ctx": 32_768}
+
+
+
+def test_cancel_after_inference_prevents_requested_tool():
+    control = JobControl(monotonic() + 60)
+
+    def request_tool(**kwargs):
+        control.cancelled.set()
+        return ChatResponse(message=tool_request("find_callers", {"symbol": "load_items"}))
+
+    client = Mock()
+    client.chat.side_effect = request_tool
+    find_callers = Mock()
+    with pytest.raises(JobStopped):
+        api.run_review(
+            client, "test-model", [], find_callers=find_callers, control=control,
+        )
+
+    find_callers.assert_not_called()
+    client.chat.assert_called_once()
 
 
 def test_review_returns_direct_answer_without_running_tool():

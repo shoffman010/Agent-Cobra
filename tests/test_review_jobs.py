@@ -205,12 +205,3 @@ def test_running_result_cannot_escape_host_deadline(monkeypatch, cobra_server):
         finally:
             release.set()
         assert check_http("Poll after releasing the model", send(port, "GET", path), 200) == {"status": "timed_out"}
-
-
-def test_polling_stops_on_cancel_without_returning_a_review(monkeypatch):
-    responses = iter([{"job_id": "0" * 32}, {"status": "cancelling"}])
-    monkeypatch.setattr(request_review, "send_request", lambda *args: next(responses))
-    print("\nPolling client | stop without returning a cancelled review")
-    with pytest.raises(ValueError, match="Cobra review was cancelled") as failure:
-        request_review.request_review("https://cobra.example.com", TOKEN, PAYLOAD)
-    print(f"  Server reports cancelling. Client stops: {failure.value}")

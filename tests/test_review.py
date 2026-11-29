@@ -36,7 +36,6 @@ def test_review_sends_fixture_diff(monkeypatch, pr_payload, post_json):
     assert client.chat.call_args.kwargs["messages"][-1]["content"] == (
         f"## Dependency code\n(none)\n\n## Diff to review\n{pr_payload['diff']}"
     )
-    print(json.loads(body)["review"])
 
 
 def tool_request(name, arguments):
@@ -224,4 +223,8 @@ def test_live_review(pr_payload, post_json):
     review = response.get("review")
     assert isinstance(review, str) and review.strip()
     assert isinstance(response.get("inline_findings"), list), "Expected inline_findings in the structured review"
-    print(json.dumps(response, indent=2, ensure_ascii=False))
+    preview = " ".join(review.split())
+    if len(preview) > 240:
+        preview = preview[:239] + "…"
+    print(f"\nLive review | {len(response['inline_findings'])} inline findings")
+    print(f"  {preview}")

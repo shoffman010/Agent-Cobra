@@ -25,10 +25,10 @@ init:
 	uv tool run pre-commit install --install-hooks
 
 chat:
-	@$(UV_ENV) python -m agent_cobra.chat
+	@PYTHONPATH="$$PWD/src$${PYTHONPATH:+:$$PYTHONPATH}" $(UV_ENV) python -m agent_cobra.chat
 
 serve:
-	@$(UV_ENV) python -m agent_cobra.api
+	@PYTHONPATH="$$PWD/src$${PYTHONPATH:+:$$PYTHONPATH}" $(UV_ENV) python -m agent_cobra.api
 
 tunnel:
 	$(call ensure_tool,cloudflared)

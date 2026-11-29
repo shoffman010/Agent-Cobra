@@ -1,5 +1,6 @@
 import json
 import os
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from secrets import compare_digest
 
@@ -29,12 +30,73 @@ def chat_messages(payload: object) -> list[dict[str, str]] | None:
     return validated
 
 
+FIND_CALLERS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "find_callers",
+        "description": (
+            "Find call sites for a Python function in this PR's source snapshot. "
+            "Use returned code as evidence and report missing caller context."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "The unqualified name of the Python function.",
+                    "maxLength": 128,
+                },
+            },
+            "required": ["symbol"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
 def run_review(
     client: Client,
     model: str,
     messages: list[dict[str, str]],
+    *,
+    find_callers: Callable[[str], str | None] | None = None,
 ) -> Message:
-    return client.chat(model=model, messages=messages).message
+    if find_callers is None:
+        return client.chat(model=model, messages=messages).message
+
+    answer = client.chat(
+        model=model,
+        messages=messages,
+        tools=[FIND_CALLERS_TOOL],
+    ).message
+    if not answer.tool_calls:
+        return answer
+    if len(answer.tool_calls) > 3:
+        raise ValueError("Review requested more than three tool calls")
+
+    history: list[Message | dict[str, str]] = [*messages, answer]
+    for call in answer.tool_calls:
+        name = call.function.name
+        arguments = call.function.arguments
+        symbol = arguments.get("symbol")
+        if (
+            name != "find_callers"
+            or arguments.keys() != {"symbol"}
+            or not isinstance(symbol, str)
+            or len(symbol) > 128
+            or not symbol.isidentifier()
+        ):
+            result = "Tool request rejected. No caller evidence was retrieved."
+        else:
+            result = find_callers(symbol) or f"No caller context available for {symbol}."
+            if len(result) > 4_000:
+                result = result[:4_000] + "\n[Caller context truncated]"
+        history.append(Message(role="tool", tool_name=name, content=result))
+
+    final = client.chat(model=model, messages=history).message
+    if final.tool_calls:
+        raise ValueError("Review requested a tool after the tool round ended")
+    return final
 
 
 def run_chat(

@@ -93,7 +93,7 @@ def test_large_context_window_is_requested(llm, post_json):
     assert llm.chat.call_args.kwargs["options"] == {"num_ctx": 32768}
 
 
-@pytest.mark.parametrize("payload", [{}, {"diff": ""}, {"diff": "   "}, {"diff": "x" * 50_001}])
+@pytest.mark.parametrize("payload", [{}, {"diff": ""}, {"diff": "   "}, {"diff": "x" * (api.MAX_REVIEW_DIFF_CHARS + 1)}])
 def test_missing_or_oversized_diff_is_rejected(llm, post_json, payload):
     status, _ = post_json("/review", TOKEN, {**payload, "dependencies": DEPENDENCIES})
     assert status == 400
@@ -104,6 +104,16 @@ def test_wrong_token_is_rejected(llm, post_json):
     status, _ = post_json("/review", "wrong-token", {"diff": DIFF, "dependencies": DEPENDENCIES})
     assert status == 401
     llm.chat.assert_not_called()
+
+
+def test_diff_at_review_limit_is_sent(llm, post_json):
+    diff = "x" * api.MAX_REVIEW_DIFF_CHARS
+
+    status, body = post_json("/review", TOKEN, {"diff": diff})
+
+    assert status == 200, body
+    llm.chat.assert_called_once()
+    assert llm.chat.call_args.kwargs["messages"][-1]["content"].endswith(diff)
 
 
 def test_structured_review_keeps_ast_context_and_builds_inline_payload(llm, post_json):

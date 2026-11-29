@@ -20,6 +20,7 @@ PROMPT_PATH = (
 )
 
 REVIEW_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8")
+MAX_REVIEW_DIFF_CHARS = 64_000
 
 
 def finding_schema() -> dict:
@@ -265,8 +266,11 @@ def main() -> None:
                     self.send_error(400, "Expected a JSON object")
                     return
                 diff = payload.get("diff")
-                if not isinstance(diff, str) or not diff.strip() or len(diff) > 50_000:
-                    self.send_error(400, "Expected a nonempty diff of up to 50000 characters")
+                if not isinstance(diff, str) or not diff.strip():
+                    self.send_error(400, "Expected a nonempty diff")
+                    return
+                if len(diff) > MAX_REVIEW_DIFF_CHARS:
+                    self.send_error(400, f"Diff exceeds the {MAX_REVIEW_DIFF_CHARS}-character limit")
                     return
                 dependencies = payload.get("dependencies")
                 dependencies = dependencies[:40_000] if isinstance(dependencies, str) else ""

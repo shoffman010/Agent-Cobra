@@ -42,6 +42,13 @@ long-running services. On Windows, run the commands in PowerShell.
 - A restarted Quick Tunnel gets a new URL. Update `COBRA_URL` and rerun
   the secrets step.
 
+### Test a review through the host
+
+Run `make test-review` with the host's HTTPS base URL in `COBRA_URL` and its
+review token in `COBRA_TOKEN` in your local `.env`. The test sends a fixture to
+the host's `/review` endpoint and prints the response. This mode only needs
+Ollama running on the host. Leave `COBRA_URL` blank to test against local Ollama.
+
 ### Team chat through the host
 
 The host generates a separate chat token with

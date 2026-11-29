@@ -1,8 +1,10 @@
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from ollama import ChatResponse, Message
 
@@ -141,16 +143,73 @@ def test_review_rejects_oversized_tool_batch_before_lookup():
     find_callers.assert_not_called()
 
 
-@pytest.mark.skipif(os.getenv("COBRA_LIVE_REVIEW") != "1", reason="run with make test-review")
-def test_live_review(pr_payload, post_json):
-    assert os.getenv("OLLAMA_BASE_URL"), "Set OLLAMA_BASE_URL in .env"
-    assert os.getenv("OLLAMA_MODEL"), "Set OLLAMA_MODEL in .env"
-    token = os.getenv("COBRA_TOKEN")
+def request_live_review(pr_payload, post_json):
+    token = os.getenv("COBRA_TOKEN", "").strip()
     assert token, "Set COBRA_TOKEN in .env"
 
-    status, body = post_json("/review", token, pr_payload)
+    remote_url = os.getenv("COBRA_URL", "").strip()
+    if remote_url:
+        url = urlsplit(remote_url)
+        assert (
+            url.scheme == "https"
+            and url.hostname
+            and url.username is None
+            and url.path in ("", "/")
+            and not url.query
+            and not url.fragment
+        ), "Set COBRA_URL to the HTTPS Cobra base URL, without /review"
+        response = httpx.post(
+            f"{remote_url.rstrip('/')}/review",
+            headers={"Authorization": f"Bearer {token}"},
+            json=pr_payload,
+            timeout=100.0,
+            follow_redirects=False,
+        )
+        return response.status_code, response.text
 
-    assert status == 200, body
+    assert os.getenv("OLLAMA_BASE_URL"), "Set OLLAMA_BASE_URL in .env for a local review"
+    assert os.getenv("OLLAMA_MODEL"), "Set OLLAMA_MODEL in .env for a local review"
+    return post_json("/review", token, pr_payload)
+
+
+def test_live_review_uses_configured_server(monkeypatch, pr_payload):
+    monkeypatch.setenv("COBRA_URL", "https://cobra.example.com/")
+    monkeypatch.setenv("COBRA_TOKEN", "review-test-token")
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    local_post = Mock()
+    remote_post = Mock(return_value=httpx.Response(200, json={"review": "Remote review"}))
+    monkeypatch.setattr(httpx, "post", remote_post)
+
+    status, body = request_live_review(pr_payload, local_post)
+
+    assert (status, json.loads(body)) == (200, {"review": "Remote review"})
+    local_post.assert_not_called()
+    remote_post.assert_called_once_with(
+        "https://cobra.example.com/review",
+        headers={"Authorization": "Bearer review-test-token"},
+        json=pr_payload,
+        timeout=100.0,
+        follow_redirects=False,
+    )
+
+
+def test_live_review_uses_local_ollama_without_url(monkeypatch, pr_payload):
+    monkeypatch.delenv("COBRA_URL", raising=False)
+    monkeypatch.setenv("COBRA_TOKEN", "review-test-token")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("OLLAMA_MODEL", "test-model")
+    local_post = Mock(return_value=(200, '{"review":"Local review"}'))
+
+    assert request_live_review(pr_payload, local_post) == local_post.return_value
+    local_post.assert_called_once_with("/review", "review-test-token", pr_payload)
+
+
+@pytest.mark.skipif(os.getenv("COBRA_LIVE_REVIEW") != "1", reason="run with make test-review")
+def test_live_review(pr_payload, post_json):
+    status, body = request_live_review(pr_payload, post_json)
+
+    assert status == 200, f"Cobra /review returned HTTP {status}: {body}"
     review = json.loads(body)["review"]
     assert isinstance(review, str) and review.strip()
     print(review)

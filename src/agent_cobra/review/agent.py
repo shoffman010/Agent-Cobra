@@ -40,22 +40,6 @@ class AgentLimits:
     time_budget: float = 60.0  # seconds for tool exploration
 
 
-def with_agent_instructions(messages: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Add the tool instructions to the system message (or as one if there is none)."""
-    if messages and messages[0].get("role") == "system":
-        first = {**messages[0], "content": f"{messages[0]['content']}\n\n{AGENT_INSTRUCTIONS}"}
-        return [first, *messages[1:]]
-    return [{"role": "system", "content": AGENT_INSTRUCTIONS}, *messages]
-
-
-def _describe(arguments: object) -> str:
-    try:
-        text = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
-    except (TypeError, ValueError):
-        text = repr(arguments)
-    return text if len(text) <= 200 else text[:200] + "…"
-
-
 def run_agent_review(
     client: Client,
     model: str,
@@ -126,3 +110,19 @@ def run_agent_review(
     if final.tool_calls:
         raise ValueError("Review requested a tool after tool use ended")
     return final, trace
+
+
+def with_agent_instructions(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Add the tool instructions to the system message (or as one if there is none)."""
+    if messages and messages[0].get("role") == "system":
+        first = {**messages[0], "content": f"{messages[0]['content']}\n\n{AGENT_INSTRUCTIONS}"}
+        return [first, *messages[1:]]
+    return [{"role": "system", "content": AGENT_INSTRUCTIONS}, *messages]
+
+
+def _describe(arguments: object) -> str:
+    try:
+        text = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        text = repr(arguments)
+    return text if len(text) <= 200 else text[:200] + "…"

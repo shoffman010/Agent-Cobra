@@ -1,5 +1,7 @@
 """Serve Cobra's authenticated chat, review, and job endpoints."""
 
+from __future__ import annotations
+
 import json
 import logging
 import os
@@ -32,6 +34,186 @@ MAX_REQUEST_BYTES = 1_000_000  # diff + dependencies + the agent code snapshot
 REVIEW_JOBS_PATH = "/review/jobs"
 JOB_PATH = re.compile(r"/review/jobs/([a-f0-9]{32})")
 JOB_MODEL_TIMEOUT = 240.0
+
+
+def main() -> None:
+    client = ollama_client()
+    model = os.environ["OLLAMA_MODEL"]
+    token = os.environ["COBRA_TOKEN"]
+    if not token:
+        raise ValueError("Set COBRA_TOKEN in .env")
+
+    chat_token = os.getenv("COBRA_CHAT_TOKEN", "")
+    if chat_token and compare_digest(chat_token.encode(), token.encode()):
+        raise ValueError("Use different values for COBRA_CHAT_TOKEN and COBRA_TOKEN.")
+
+    review_auth = f"Bearer {token}".encode()
+    post_auth = {"/review": review_auth, REVIEW_JOBS_PATH: review_auth}
+    if chat_token:
+        post_auth["/chat"] = f"Bearer {chat_token}".encode()
+
+    state = ServerState(
+        client, model, review_auth, post_auth,
+        allowed_repo=os.getenv("COBRA_REPO", "").strip().casefold(),
+    )
+    try:
+        with HTTPServer(("127.0.0.1", 8080), partial(ReviewHandler, state)) as server:
+            print("Cobra API listening on http://127.0.0.1:8080", flush=True)
+            server.serve_forever()
+    finally:
+        state.jobs.close()
+
+
+class ReviewHandler(BaseHTTPRequestHandler):
+    def __init__(self, state: ServerState, request, client_address, server) -> None:
+        self.state = state
+        super().__init__(request, client_address, server)
+
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(10)
+
+    def do_POST(self) -> None:
+        token = self.state.post_auth.get(self.path)
+        if token is None:
+            self.send_error(404)
+            return
+        if not self.authorized(token):
+            return
+
+        try:
+            payload = self.read_json()
+            if self.path == "/chat":
+                self.handle_chat(payload)
+            else:
+                review = prepare_review(payload, self.state.allowed_repo)
+                self.handle_review(review)
+        except RequestError as error:
+            self.send_error(error.status, str(error))
+
+    def do_GET(self) -> None:
+        job_id = self.job_id()
+        if job_id is None:
+            return
+        result = self.state.jobs.status(job_id)
+        if result is None:
+            self.send_error(404, "Unknown or expired review job")
+            return
+        self.send_json(200, result)
+
+    def do_DELETE(self) -> None:
+        job_id = self.job_id()
+        if job_id is None:
+            return
+        state = self.state.jobs.cancel(job_id)
+        if state is None:
+            self.send_error(404, "Unknown or expired review job")
+            return
+        status = {"cancelled": 200, "cancelling": 202}.get(state, 409)
+        self.send_json(status, {"status": state})
+
+    def handle_review(self, review: PreparedReview) -> None:
+        if self.path == REVIEW_JOBS_PATH:
+            job_id = self.state.jobs.submit(partial(self.state.run_background_review, review))
+            if job_id is None:
+                self.send_error(503, "Review queue is full")
+                return
+            self.send_json(202, {"job_id": job_id})
+            return
+
+        self.run_now(partial(run_prepared_review, self.state.client, self.state.model, review))
+
+    def handle_chat(self, payload: object) -> None:
+        messages = chat_messages(payload)
+        if messages is None:
+            raise RequestError("Expected alternating chat messages ending with a user turn")
+        self.run_now(partial(self.state.chat_reply, messages))
+
+    def run_now(self, work: Callable[[], dict]) -> None:
+        if not self.state.inference_lock.acquire(blocking=False):
+            self.send_error(503, "Cobra is running another request")
+            return
+        try:
+            response = work()
+        except ReviewFailure as error:
+            self.send_error(502, str(error))
+            return
+        finally:
+            self.state.inference_lock.release()
+        self.send_json(200, response)
+
+    def job_id(self) -> str | None:
+        match = JOB_PATH.fullmatch(self.path)
+        if match is None:
+            self.send_error(404)
+            return None
+        if not self.authorized(self.state.review_auth):
+            return None
+        return match[1]
+
+    def authorized(self, token: bytes) -> bool:
+        if compare_digest(self.headers.get("Authorization", "").encode(), token):
+            return True
+        self.send_error(401)
+        return False
+
+    def read_json(self) -> object:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise RequestError("Invalid Content-Length") from None
+        if not 0 < length <= MAX_REQUEST_BYTES:
+            raise RequestError(f"Expected a body of up to {MAX_REQUEST_BYTES} bytes", status=413)
+
+        try:
+            raw_body = self.rfile.read(length)
+            if len(raw_body) == length:
+                return json.loads(raw_body)
+        except (ValueError, TimeoutError, RecursionError):
+            raise RequestError("Invalid JSON body") from None
+        raise RequestError("Incomplete request body")
+
+    def send_json(self, status: int, response: dict) -> None:
+        body = json.dumps(response, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@dataclass
+class ServerState:
+    client: Client
+    model: str
+    review_auth: bytes
+    post_auth: dict[str, bytes]
+    allowed_repo: str
+    jobs: ReviewJobs = field(default_factory=ReviewJobs)
+    inference_lock: Lock = field(default_factory=Lock)
+
+    def run_background_review(self, review: PreparedReview, control: JobControl) -> dict:
+        while not self.inference_lock.acquire(timeout=min(0.25, control.remaining())):
+            continue
+        try:
+            client = ollama_client(timeout=min(JOB_MODEL_TIMEOUT, control.remaining()))
+            try:
+                return run_prepared_review(client, self.model, review, control)
+            finally:
+                client.close()
+        finally:
+            self.inference_lock.release()
+
+    def chat_reply(self, messages: list[dict[str, str]]) -> dict:
+        try:
+            answer = run_chat(self.client, self.model, messages)
+        except (ConnectionError, HTTPError, ResponseError, ValueError):
+            raise ReviewFailure("Ollama request failed") from None
+        return {"reply": reply_text(answer)}
 
 
 class HTTPServer(ThreadingHTTPServer):
@@ -90,186 +272,6 @@ def run_chat(
         messages=messages,
         options={"num_predict": 512},
     ).message
-
-
-@dataclass
-class ServerState:
-    client: Client
-    model: str
-    review_auth: bytes
-    post_auth: dict[str, bytes]
-    allowed_repo: str
-    jobs: ReviewJobs = field(default_factory=ReviewJobs)
-    inference_lock: Lock = field(default_factory=Lock)
-
-    def run_background_review(self, review: PreparedReview, control: JobControl) -> dict:
-        while not self.inference_lock.acquire(timeout=min(0.25, control.remaining())):
-            continue
-        try:
-            client = ollama_client(timeout=min(JOB_MODEL_TIMEOUT, control.remaining()))
-            try:
-                return run_prepared_review(client, self.model, review, control)
-            finally:
-                client.close()
-        finally:
-            self.inference_lock.release()
-
-    def chat_reply(self, messages: list[dict[str, str]]) -> dict:
-        try:
-            answer = run_chat(self.client, self.model, messages)
-        except (ConnectionError, HTTPError, ResponseError, ValueError):
-            raise ReviewFailure("Ollama request failed") from None
-        return {"reply": reply_text(answer)}
-
-
-class ReviewHandler(BaseHTTPRequestHandler):
-    def __init__(self, state: ServerState, request, client_address, server) -> None:
-        self.state = state
-        super().__init__(request, client_address, server)
-
-    def setup(self) -> None:
-        super().setup()
-        self.connection.settimeout(10)
-
-    def send_json(self, status: int, response: dict) -> None:
-        body = json.dumps(response, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def authorized(self, token: bytes) -> bool:
-        if compare_digest(self.headers.get("Authorization", "").encode(), token):
-            return True
-        self.send_error(401)
-        return False
-
-    def job_id(self) -> str | None:
-        match = JOB_PATH.fullmatch(self.path)
-        if match is None:
-            self.send_error(404)
-            return None
-        if not self.authorized(self.state.review_auth):
-            return None
-        return match[1]
-
-    def do_GET(self) -> None:
-        job_id = self.job_id()
-        if job_id is None:
-            return
-        result = self.state.jobs.status(job_id)
-        if result is None:
-            self.send_error(404, "Unknown or expired review job")
-            return
-        self.send_json(200, result)
-
-    def do_DELETE(self) -> None:
-        job_id = self.job_id()
-        if job_id is None:
-            return
-        state = self.state.jobs.cancel(job_id)
-        if state is None:
-            self.send_error(404, "Unknown or expired review job")
-            return
-        status = {"cancelled": 200, "cancelling": 202}.get(state, 409)
-        self.send_json(status, {"status": state})
-
-    def read_json(self) -> object:
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            raise RequestError("Invalid Content-Length") from None
-        if not 0 < length <= MAX_REQUEST_BYTES:
-            raise RequestError(f"Expected a body of up to {MAX_REQUEST_BYTES} bytes", status=413)
-
-        try:
-            raw_body = self.rfile.read(length)
-            if len(raw_body) == length:
-                return json.loads(raw_body)
-        except (ValueError, TimeoutError, RecursionError):
-            raise RequestError("Invalid JSON body") from None
-        raise RequestError("Incomplete request body")
-
-    def do_POST(self) -> None:
-        token = self.state.post_auth.get(self.path)
-        if token is None:
-            self.send_error(404)
-            return
-        if not self.authorized(token):
-            return
-
-        try:
-            payload = self.read_json()
-            if self.path == "/chat":
-                self.handle_chat(payload)
-            else:
-                review = prepare_review(payload, self.state.allowed_repo)
-                self.handle_review(review)
-        except RequestError as error:
-            self.send_error(error.status, str(error))
-
-    def handle_chat(self, payload: object) -> None:
-        messages = chat_messages(payload)
-        if messages is None:
-            raise RequestError("Expected alternating chat messages ending with a user turn")
-        self.run_now(partial(self.state.chat_reply, messages))
-
-    def handle_review(self, review: PreparedReview) -> None:
-        if self.path == REVIEW_JOBS_PATH:
-            job_id = self.state.jobs.submit(partial(self.state.run_background_review, review))
-            if job_id is None:
-                self.send_error(503, "Review queue is full")
-                return
-            self.send_json(202, {"job_id": job_id})
-            return
-
-        self.run_now(partial(run_prepared_review, self.state.client, self.state.model, review))
-
-    def run_now(self, work: Callable[[], dict]) -> None:
-        if not self.state.inference_lock.acquire(blocking=False):
-            self.send_error(503, "Cobra is running another request")
-            return
-        try:
-            response = work()
-        except ReviewFailure as error:
-            self.send_error(502, str(error))
-            return
-        finally:
-            self.state.inference_lock.release()
-        self.send_json(200, response)
-
-    def log_message(self, format: str, *args: object) -> None:
-        pass
-
-
-def main() -> None:
-    client = ollama_client()
-    model = os.environ["OLLAMA_MODEL"]
-    token = os.environ["COBRA_TOKEN"]
-    if not token:
-        raise ValueError("Set COBRA_TOKEN in .env")
-
-    chat_token = os.getenv("COBRA_CHAT_TOKEN", "")
-    if chat_token and compare_digest(chat_token.encode(), token.encode()):
-        raise ValueError("Use different values for COBRA_CHAT_TOKEN and COBRA_TOKEN.")
-
-    review_auth = f"Bearer {token}".encode()
-    post_auth = {"/review": review_auth, REVIEW_JOBS_PATH: review_auth}
-    if chat_token:
-        post_auth["/chat"] = f"Bearer {chat_token}".encode()
-
-    state = ServerState(
-        client, model, review_auth, post_auth,
-        allowed_repo=os.getenv("COBRA_REPO", "").strip().casefold(),
-    )
-    try:
-        with HTTPServer(("127.0.0.1", 8080), partial(ReviewHandler, state)) as server:
-            print("Cobra API listening on http://127.0.0.1:8080", flush=True)
-            server.serve_forever()
-    finally:
-        state.jobs.close()
 
 
 if __name__ == "__main__":

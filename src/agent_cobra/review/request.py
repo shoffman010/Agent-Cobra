@@ -30,63 +30,6 @@ class PreparedReview:
     line_references: LineReferenceMap = field(default_factory=dict)
 
 
-def structured_review_prompt(
-    payload: dict,
-    diff: str,
-    dependencies: str,
-) -> tuple[list[dict[str, str]], set[str], LineReferenceMap]:
-    title = payload.get("pr_title", "")
-    description = payload.get("pr_body")
-    repository = payload.get("repository")
-    pr_number = payload.get("pr_number")
-    files = payload.get("files", [])
-
-    if not isinstance(title, str) or len(title) > 500:
-        raise ValueError("Invalid PR title")
-
-    if description is None:
-        description = ""
-    if not isinstance(description, str) or len(description) > 10_000:
-        raise ValueError("Invalid PR description")
-
-    if not isinstance(repository, str) or not repository or len(repository) > 250:
-        raise ValueError("Invalid repository name")
-
-    if type(pr_number) is not int or pr_number < 1:
-        raise ValueError("Invalid PR number")
-
-    if (
-        not isinstance(files, list)
-        or len(files) > 500
-        or any(
-            not isinstance(path, str) or not path or len(path) > 1000
-            for path in files
-        )
-    ):
-        raise ValueError("Invalid changed files list")
-
-    # Add deterministic references to diff lines. The LLM copies these labels
-    # instead of calculating absolute line numbers itself.
-    annotated_diff, line_references = annotate_diff(diff)
-
-    context = {
-        "pr_title": title,
-        "pr_description": description,
-        "dependencies": dependencies,
-        "diff": annotated_diff,
-    }
-
-    messages = [
-        {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": json.dumps(context, ensure_ascii=False),
-        },
-    ]
-
-    return messages, set(files), line_references
-
-
 def prepare_review(payload: object, allowed_repo: str) -> PreparedReview:
     if not isinstance(payload, dict):
         raise RequestError("Expected a JSON object")
@@ -144,3 +87,60 @@ def prepare_review(payload: object, allowed_repo: str) -> PreparedReview:
         },
     ]
     return PreparedReview(messages, tools=tools)
+
+
+def structured_review_prompt(
+    payload: dict,
+    diff: str,
+    dependencies: str,
+) -> tuple[list[dict[str, str]], set[str], LineReferenceMap]:
+    title = payload.get("pr_title", "")
+    description = payload.get("pr_body")
+    repository = payload.get("repository")
+    pr_number = payload.get("pr_number")
+    files = payload.get("files", [])
+
+    if not isinstance(title, str) or len(title) > 500:
+        raise ValueError("Invalid PR title")
+
+    if description is None:
+        description = ""
+    if not isinstance(description, str) or len(description) > 10_000:
+        raise ValueError("Invalid PR description")
+
+    if not isinstance(repository, str) or not repository or len(repository) > 250:
+        raise ValueError("Invalid repository name")
+
+    if type(pr_number) is not int or pr_number < 1:
+        raise ValueError("Invalid PR number")
+
+    if (
+        not isinstance(files, list)
+        or len(files) > 500
+        or any(
+            not isinstance(path, str) or not path or len(path) > 1000
+            for path in files
+        )
+    ):
+        raise ValueError("Invalid changed files list")
+
+    # Add deterministic references to diff lines. The LLM copies these labels
+    # instead of calculating absolute line numbers itself.
+    annotated_diff, line_references = annotate_diff(diff)
+
+    context = {
+        "pr_title": title,
+        "pr_description": description,
+        "dependencies": dependencies,
+        "diff": annotated_diff,
+    }
+
+    messages = [
+        {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": json.dumps(context, ensure_ascii=False),
+        },
+    ]
+
+    return messages, set(files), line_references

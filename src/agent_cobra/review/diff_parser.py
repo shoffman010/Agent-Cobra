@@ -17,35 +17,6 @@ class DiffParseError(ValueError):
     """Raised when a unified diff cannot be annotated safely."""
 
 
-def _decode_diff_path(raw_path: str) -> str | None:
-    """Decode a path from a ---/+++ file header.
-
-    Git may quote paths containing spaces or special characters. Its quoted
-    path syntax is close enough to Python string-literal syntax for
-    ``ast.literal_eval`` to decode the common C-style escapes Git emits.
-    """
-    raw_path = raw_path.split("\t", 1)[0].strip()
-    if raw_path == "/dev/null":
-        return None
-
-    if raw_path.startswith('"'):
-        try:
-            decoded = ast.literal_eval(raw_path)
-        except (SyntaxError, ValueError):
-            raise DiffParseError(f"Cannot decode quoted diff path: {raw_path!r}")
-        if not isinstance(decoded, str):
-            raise DiffParseError(f"Invalid quoted diff path: {raw_path!r}")
-        raw_path = decoded
-
-    if raw_path.startswith("a/") or raw_path.startswith("b/"):
-        raw_path = raw_path[2:]
-
-    if not raw_path or raw_path.startswith("/") or "\x00" in raw_path:
-        raise DiffParseError(f"Invalid diff path: {raw_path!r}")
-
-    return raw_path
-
-
 def annotate_diff(diff: str) -> tuple[str, LineReferenceMap]:
     """Add explicit L/R line references to each unified-diff hunk.
 
@@ -139,3 +110,32 @@ def annotate_diff(diff: str) -> tuple[str, LineReferenceMap]:
         raise DiffParseError("Diff ended before the declared hunk ranges were consumed")
 
     return "".join(output), line_references
+
+
+def _decode_diff_path(raw_path: str) -> str | None:
+    """Decode a path from a ---/+++ file header.
+
+    Git may quote paths containing spaces or special characters. Its quoted
+    path syntax is close enough to Python string-literal syntax for
+    ``ast.literal_eval`` to decode the common C-style escapes Git emits.
+    """
+    raw_path = raw_path.split("\t", 1)[0].strip()
+    if raw_path == "/dev/null":
+        return None
+
+    if raw_path.startswith('"'):
+        try:
+            decoded = ast.literal_eval(raw_path)
+        except (SyntaxError, ValueError):
+            raise DiffParseError(f"Cannot decode quoted diff path: {raw_path!r}")
+        if not isinstance(decoded, str):
+            raise DiffParseError(f"Invalid quoted diff path: {raw_path!r}")
+        raw_path = decoded
+
+    if raw_path.startswith("a/") or raw_path.startswith("b/"):
+        raw_path = raw_path[2:]
+
+    if not raw_path or raw_path.startswith("/") or "\x00" in raw_path:
+        raise DiffParseError(f"Invalid diff path: {raw_path!r}")
+
+    return raw_path

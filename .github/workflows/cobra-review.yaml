@@ -20,12 +20,13 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      PR: ${{ github.event.pull_request.number || inputs.pr }}
 
     steps:
       - name: Fetch PR data
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
         shell: bash
         run: |
           set -euo pipefail
@@ -33,7 +34,7 @@ jobs:
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
 
           gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
-            --json number,title,body,url,author,baseRefName,headRefName,baseRefOid,headRefOid,isDraft,labels,files,additions,deletions \
+            --json number,title,body,baseRefOid,headRefOid,files \
             > "$RUNNER_TEMP/pr.json"
 
           gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" \
@@ -48,7 +49,6 @@ jobs:
       - name: Extract dependencies
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
         shell: bash
         run: |
           set -euo pipefail
@@ -99,17 +99,7 @@ jobs:
               pr_number: $pr[0].number,
               pr_title: $pr[0].title,
               pr_body: $pr[0].body,
-              pr_url: $pr[0].url,
-              author: $pr[0].author.login,
-              base_branch: $pr[0].baseRefName,
-              head_branch: $pr[0].headRefName,
-              base_sha: $pr[0].baseRefOid,
-              head_sha: $pr[0].headRefOid,
-              is_draft: $pr[0].isDraft,
-              labels: [$pr[0].labels[].name],
               files: [$pr[0].files[].path],
-              additions: $pr[0].additions,
-              deletions: $pr[0].deletions,
               diff: $diff,
               dependencies: $dependencies,
               snapshot: $snapshot[0]
@@ -162,7 +152,6 @@ jobs:
       - name: Verify PR has not changed
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
         shell: bash
         run: |
           set -euo pipefail
@@ -178,7 +167,6 @@ jobs:
       - name: Publish review to Pull Request
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
         shell: bash
         run: |
           set -euo pipefail

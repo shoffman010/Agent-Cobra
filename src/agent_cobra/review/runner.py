@@ -36,6 +36,40 @@ FIND_CALLERS_TOOL = {
 }
 
 
+def run_prepared_review(
+    client: Client,
+    model: str,
+    review: PreparedReview,
+    control: JobControl | None = None,
+) -> dict:
+    schema = REVIEW_SCHEMA if review.structured else None
+    trace = None
+    try:
+        if review.tools is None:
+            answer = run_review(
+                client, model, review.messages, output_schema=schema, control=control,
+            )
+        else:
+            answer, trace = run_agent_review(
+                client, model, review.messages, review.tools,
+                output_schema=schema, control=control,
+            )
+    except (ConnectionError, HTTPError, ResponseError, ValueError):
+        raise ReviewFailure("Ollama request failed") from None
+
+    reply = reply_text(answer)
+    if review.structured:
+        response = parse_review(reply, review.changed_files, review.line_references)
+        if response is None:
+            raise ReviewFailure("Ollama returned invalid review JSON")
+    else:
+        response = {"review": reply}
+
+    if trace is not None:
+        response["agent_trace"] = trace
+    return response
+
+
 def run_review(
     client: Client,
     model: str,
@@ -103,37 +137,3 @@ def reply_text(answer: Message) -> str:
     if not reply:
         raise ReviewFailure("Ollama returned an empty response")
     return reply
-
-
-def run_prepared_review(
-    client: Client,
-    model: str,
-    review: PreparedReview,
-    control: JobControl | None = None,
-) -> dict:
-    schema = REVIEW_SCHEMA if review.structured else None
-    trace = None
-    try:
-        if review.tools is None:
-            answer = run_review(
-                client, model, review.messages, output_schema=schema, control=control,
-            )
-        else:
-            answer, trace = run_agent_review(
-                client, model, review.messages, review.tools,
-                output_schema=schema, control=control,
-            )
-    except (ConnectionError, HTTPError, ResponseError, ValueError):
-        raise ReviewFailure("Ollama request failed") from None
-
-    reply = reply_text(answer)
-    if review.structured:
-        response = parse_review(reply, review.changed_files, review.line_references)
-        if response is None:
-            raise ReviewFailure("Ollama returned invalid review JSON")
-    else:
-        response = {"review": reply}
-
-    if trace is not None:
-        response["agent_trace"] = trace
-    return response

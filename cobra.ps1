@@ -7,6 +7,33 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Invoke-Cobra($Action, $Repo) {
+    if ($Action -eq 'init-ci' -and -not $Repo) {
+        throw 'Usage: .\cobra.ps1 init-ci -Repo OWNER/REPO'
+    }
+    if ($Action -ne 'tunnel') {
+        Ensure-CobraTool uv 'astral-sh.uv'
+    }
+    switch ($Action) {
+        'init' {
+            Invoke-CobraTool uv @('sync')
+            Invoke-CobraTool uv @('run', '--no-env-file', 'python', 'scripts/setup_env.py')
+            Invoke-CobraTool uv @('tool', 'install', 'pre-commit')
+            Invoke-CobraTool uv @('tool', 'run', 'pre-commit', 'install', '--install-hooks')
+        }
+        'chat' { Invoke-CobraWithEnv @('-m', 'agent_cobra.chat') }
+        'serve' { Invoke-CobraWithEnv @('-m', 'agent_cobra.api') }
+        'tunnel' {
+            Ensure-CobraTool cloudflared 'Cloudflare.cloudflared'
+            Invoke-CobraTool cloudflared @('tunnel', '--url', 'http://127.0.0.1:8080')
+        }
+        'init-ci' {
+            Ensure-CobraTool gh 'GitHub.cli'
+            Invoke-CobraWithEnv @('scripts/setup_ci.py', '--repo', $Repo)
+        }
+    }
+}
+
 function Invoke-CobraTool($Command, $Arguments) {
     & $Command @Arguments
     if ($LASTEXITCODE -ne 0) {
@@ -40,7 +67,7 @@ function Ensure-CobraTool($Command, $PackageId) {
 function Invoke-CobraWithEnv($Arguments) {
     $saved = @{}
     foreach ($name in @('OLLAMA_BASE_URL', 'OLLAMA_MODEL', 'COBRA_URL', 'COBRA_TOKEN',
-                       'COBRA_CHAT_URL', 'COBRA_CHAT_TOKEN')) {
+                       'COBRA_CHAT_URL', 'COBRA_CHAT_TOKEN', 'COBRA_REPO')) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
         [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }
@@ -55,30 +82,7 @@ function Invoke-CobraWithEnv($Arguments) {
 
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    if ($Action -eq 'init-ci' -and -not $Repo) {
-        throw 'Usage: .\cobra.ps1 init-ci -Repo OWNER/REPO'
-    }
-    if ($Action -ne 'tunnel') {
-        Ensure-CobraTool uv 'astral-sh.uv'
-    }
-    switch ($Action) {
-        'init' {
-            Invoke-CobraTool uv @('sync')
-            Invoke-CobraTool uv @('run', '--no-env-file', 'python', 'scripts/setup_env.py')
-            Invoke-CobraTool uv @('tool', 'install', 'pre-commit')
-            Invoke-CobraTool uv @('tool', 'run', 'pre-commit', 'install', '--install-hooks')
-        }
-        'chat' { Invoke-CobraWithEnv @('-m', 'agent_cobra.chat') }
-        'serve' { Invoke-CobraWithEnv @('-m', 'agent_cobra.api') }
-        'tunnel' {
-            Ensure-CobraTool cloudflared 'Cloudflare.cloudflared'
-            Invoke-CobraTool cloudflared @('tunnel', '--url', 'http://127.0.0.1:8080')
-        }
-        'init-ci' {
-            Ensure-CobraTool gh 'GitHub.cli'
-            Invoke-CobraWithEnv @('scripts/setup_ci.py', '--repo', $Repo)
-        }
-    }
+    Invoke-Cobra $Action $Repo
 } finally {
     Pop-Location
 }

@@ -54,21 +54,6 @@ class ReviewJobs:
         self._lock = Lock()
         self._jobs: dict[str, ReviewJob] = {}
 
-    def _transition(self, job_id: str, job: ReviewJob, state: str) -> None:
-        job.state = state
-        if state not in ("queued", "running", "cancelling"):
-            job.finished_at = monotonic()
-        LOGGER.info("%s", json.dumps({"event": "cobra.review_job", "job_id": job_id, "status": state}))
-
-    def _prune(self, now: float) -> None:
-        expired = [
-            job_id for job_id, job in self._jobs.items()
-            if job.finished_at is not None and now - job.finished_at >= JOB_TTL
-            and job.future is not None and job.future.done()
-        ]
-        for job_id in expired:
-            del self._jobs[job_id]
-
     def submit(self, review: Callable[[JobControl], dict]) -> str | None:
         with self._lock:
             now = monotonic()
@@ -82,6 +67,34 @@ class ReviewJobs:
             self._jobs[job_id] = job
             self._transition(job_id, job, "queued")
             return job_id
+
+    def status(self, job_id: str) -> dict | None:
+        with self._lock:
+            job = self._lookup(job_id)
+            if job is None:
+                return None
+            response = {"status": job.state}
+            if job.result is not None:
+                response["result"] = job.result
+            if job.error is not None:
+                response["error"] = job.error
+            return response
+
+    def cancel(self, job_id: str) -> str | None:
+        with self._lock:
+            job = self._lookup(job_id)
+            if job is None:
+                return None
+            if job.state in ("queued", "running"):
+                self._cancel(job_id, job)
+            return job.state
+
+    def close(self) -> None:
+        with self._lock:
+            for job_id, job in self._jobs.items():
+                if job.state in ("queued", "running"):
+                    self._cancel(job_id, job)
+            self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _run(self, job_id: str, job: ReviewJob, review: Callable[[JobControl], dict]) -> None:
         with self._lock:
@@ -126,18 +139,6 @@ class ReviewJobs:
             self._transition(job_id, job, "timed_out")
         return job
 
-    def status(self, job_id: str) -> dict | None:
-        with self._lock:
-            job = self._lookup(job_id)
-            if job is None:
-                return None
-            response = {"status": job.state}
-            if job.result is not None:
-                response["result"] = job.result
-            if job.error is not None:
-                response["error"] = job.error
-            return response
-
     def _cancel(self, job_id: str, job: ReviewJob) -> None:
         job.control.cancelled.set()
         if job.state == "queued":
@@ -147,18 +148,17 @@ class ReviewJobs:
         else:
             self._transition(job_id, job, "cancelling")
 
-    def cancel(self, job_id: str) -> str | None:
-        with self._lock:
-            job = self._lookup(job_id)
-            if job is None:
-                return None
-            if job.state in ("queued", "running"):
-                self._cancel(job_id, job)
-            return job.state
+    def _transition(self, job_id: str, job: ReviewJob, state: str) -> None:
+        job.state = state
+        if state not in ("queued", "running", "cancelling"):
+            job.finished_at = monotonic()
+        LOGGER.info("%s", json.dumps({"event": "cobra.review_job", "job_id": job_id, "status": state}))
 
-    def close(self) -> None:
-        with self._lock:
-            for job_id, job in self._jobs.items():
-                if job.state in ("queued", "running"):
-                    self._cancel(job_id, job)
-            self._executor.shutdown(wait=False, cancel_futures=True)
+    def _prune(self, now: float) -> None:
+        expired = [
+            job_id for job_id, job in self._jobs.items()
+            if job.finished_at is not None and now - job.finished_at >= JOB_TTL
+            and job.future is not None and job.future.done()
+        ]
+        for job_id in expired:
+            del self._jobs[job_id]

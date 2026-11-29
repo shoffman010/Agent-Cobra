@@ -28,27 +28,33 @@ def main() -> None:
     except ValueError:
         raise SystemExit("COBRA_URL must be an HTTPS URL.") from None
 
-    auth_status = ["gh", "auth", "status", "--active", "--hostname", "github.com"]
-    login = ["gh", "auth", "login", "--hostname", "github.com", "--web", "--skip-ssh-key"]
     try:
-        if subprocess.run(auth_status, check=False).returncode:
-            if not sys.stdin.isatty():
-                raise SystemExit("Run gh auth login --hostname github.com from a terminal.")
-            print("Sign in to GitHub CLI to continue.", flush=True)
-            subprocess.run(login, check=True)
-            subprocess.run(auth_status, check=True)
-
-        for name, value in (("COBRA_URL", url), ("COBRA_TOKEN", token)):
-            subprocess.run(
-                ["gh", "secret", "set", name, "--app", "actions",
-                 "--repo", f"github.com/{repo}"],
-                input=value.encode("utf-8"),
-                check=True,
-            )
+        ensure_github_login()
+        set_actions_secret(repo, "COBRA_URL", url)
+        set_actions_secret(repo, "COBRA_TOKEN", token)
     except FileNotFoundError:
         raise SystemExit("Install the GitHub CLI (gh) and try again.") from None
     except subprocess.CalledProcessError as error:
         raise SystemExit(f"GitHub CLI exited with status {error.returncode}.") from None
+
+
+def ensure_github_login() -> None:
+    auth_status = ["gh", "auth", "status", "--active", "--hostname", "github.com"]
+    login = ["gh", "auth", "login", "--hostname", "github.com", "--web", "--skip-ssh-key"]
+    if subprocess.run(auth_status, check=False).returncode:
+        if not sys.stdin.isatty():
+            raise SystemExit("Run gh auth login --hostname github.com from a terminal.")
+        print("Sign in to GitHub CLI to continue.", flush=True)
+        subprocess.run(login, check=True)
+        subprocess.run(auth_status, check=True)
+
+
+def set_actions_secret(repo: str, name: str, value: str) -> None:
+    subprocess.run(
+        ["gh", "secret", "set", name, "--app", "actions", "--repo", f"github.com/{repo}"],
+        input=value.encode("utf-8"),
+        check=True,
+    )
 
 
 if __name__ == "__main__":

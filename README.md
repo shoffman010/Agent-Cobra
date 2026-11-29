@@ -143,7 +143,7 @@ lifecycle logs omit PR contents, model replies, and credentials.
 Restart the host with the new server before enabling the updated workflow.
 The current tunnel URL and credentials can be reused. If the workflow is
 installed in another repo, update its workflow and copy
-`scripts/request_review.py` to the trusted base branch.
+`scripts/request_review.py` and `scripts/build_snapshot.py` to the trusted base branch.
 
 ### Test a review through the host
 

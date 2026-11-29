@@ -1,0 +1,184 @@
+"""Tests for the review agent's read-only tools (src/agent_cobra/review/tools.py)."""
+import pytest
+
+from agent_cobra.review.tools import (
+    MAX_READ_LINES,
+    MAX_RESULT_CHARS,
+    MAX_SNAPSHOT_CHARS,
+    TOOL_NAMES,
+    ReviewTools,
+    ToolError,
+    parse_snapshot,
+)
+
+FILES = {
+    "src/pkg/items.py": (
+        "def load_items(source):\n"
+        "    if not source:\n"
+        "        return None\n"
+        "    return list(source)\n"
+    ),
+    "src/pkg/report.py": (
+        "from .items import load_items\n"
+        "\n"
+        "def total(source):\n"
+        "    return sum(item.price for item in load_items(source))\n"
+    ),
+    "src/pkg/models.py": (
+        "class Item:\n"
+        "    @property\n"
+        "    def price(self):\n"
+        "        return 1\n"
+    ),
+    "README.md": "Run load_items to fetch items.\n",
+}
+DIFF = (
+    "diff --git a/src/pkg/items.py b/src/pkg/items.py\n"
+    "--- a/src/pkg/items.py\n"
+    "+++ b/src/pkg/items.py\n"
+    "@@ -3 +3 @@\n"
+    "-        return []\n"
+    "+        return None\n"
+    "diff --git a/README.md b/README.md\n"
+    "--- a/README.md\n"
+    "+++ b/README.md\n"
+    "@@ -1 +1 @@\n"
+    "-Run it.\n"
+    "+Run load_items to fetch items.\n"
+)
+
+
+@pytest.fixture
+def tools() -> ReviewTools:
+    return ReviewTools(dict(FILES), DIFF)
+
+
+# --- each tool ------------------------------------------------------------------
+
+
+def test_list_files_all_and_by_directory(tools):
+    assert tools.run("list_files", {}).splitlines() == sorted(FILES)
+    assert tools.run("list_files", {"directory": "src/pkg/"}).splitlines() == [
+        "src/pkg/items.py", "src/pkg/models.py", "src/pkg/report.py",
+    ]
+    assert "No files" in tools.run("list_files", {"directory": "docs"})
+
+
+def test_read_file_returns_numbered_lines(tools):
+    out = tools.run("read_file", {"path": "src/pkg/items.py", "start_line": 2, "end_line": 3})
+    assert out == (
+        "src/pkg/items.py lines 2-3 of 4:\n"
+        "2:     if not source:\n"
+        "3:         return None"
+    )
+
+
+def test_read_file_caps_lines_and_accepts_numeric_strings():
+    tools = ReviewTools({"big.py": "\n".join(f"x{i} = {i}" for i in range(1, 501))})
+    out = tools.run("read_file", {"path": "big.py", "start_line": "1"})
+    assert f"lines 1-{MAX_READ_LINES} of 500" in out
+    assert f"{MAX_READ_LINES + 1}:" not in out
+
+
+def test_read_file_past_the_end(tools):
+    assert "has only 4 lines" in tools.run("read_file", {"path": "src/pkg/items.py", "start_line": 99})
+
+
+def test_grep_with_and_without_glob(tools):
+    assert tools.run("grep", {"text": "load_items"}).splitlines() == [
+        "README.md:1: Run load_items to fetch items.",
+        "src/pkg/items.py:1: def load_items(source):",
+        "src/pkg/report.py:1: from .items import load_items",
+        "src/pkg/report.py:4: return sum(item.price for item in load_items(source))",
+    ]
+    assert "README.md" not in tools.run("grep", {"text": "load_items", "path_glob": "*.py"})
+    assert "No lines contain" in tools.run("grep", {"text": "does_not_exist"})
+
+
+def test_find_callers_finds_calls_not_definitions_or_imports(tools):
+    assert tools.run("find_callers", {"symbol": "load_items"}) == (
+        "src/pkg/report.py:4: return sum(item.price for item in load_items(source))"
+    )
+    assert "No calls to unused" in tools.run("find_callers", {"symbol": "unused"})
+
+
+def test_get_definition_includes_decorators_and_classes(tools):
+    out = tools.run("get_definition", {"symbol": "price"})
+    assert out.startswith("src/pkg/models.py lines 2-4:\n    @property")
+    assert "class Item:" in tools.run("get_definition", {"symbol": "Item"})
+    assert "No definition of missing" in tools.run("get_definition", {"symbol": "missing"})
+
+
+def test_get_diff_for_one_file(tools):
+    out = tools.run("get_diff", {"path": "src/pkg/items.py"})
+    assert out.startswith("diff --git a/src/pkg/items.py b/src/pkg/items.py")
+    assert "+        return None" in out
+    assert "README" not in out
+    assert "not changed in this PR" in tools.run("get_diff", {"path": "src/pkg/report.py"})
+
+
+def test_files_with_syntax_errors_are_skipped():
+    tools = ReviewTools({"bad.py": "def (:\n", "ok.py": "def f():\n    g()\n"})
+    assert tools.run("find_callers", {"symbol": "g"}) == "ok.py:2: g()"
+
+
+def test_results_are_capped():
+    tools = ReviewTools({"big.md": "match " * 2_000 + "\n"})
+    out = tools.run("read_file", {"path": "big.md"})
+    assert len(out) <= MAX_RESULT_CHARS + len("\n[Result truncated]")
+    assert out.endswith("[Result truncated]")
+
+
+# --- rejected requests ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "message"),
+    [
+        ("delete_file", {"path": "x"}, "Unknown tool"),
+        ("read_file", ["src/pkg/items.py"], "JSON object"),
+        ("read_file", {"path": "src/pkg/items.py", "mode": "w"}, "Unexpected argument"),
+        ("read_file", {}, "'path'"),
+        ("read_file", {"path": "../../etc/passwd"}, "not in the snapshot"),
+        ("read_file", {"path": "src/pkg/items.py", "start_line": 0}, "positive integer"),
+        ("read_file", {"path": "src/pkg/items.py", "start_line": True}, "positive integer"),
+        ("read_file", {"path": "src/pkg/items.py", "start_line": 5, "end_line": 2}, "before"),
+        ("grep", {"text": ""}, "'text'"),
+        ("find_callers", {"symbol": "load_items()"}, "plain Python name"),
+        ("get_definition", {"symbol": 5}, "'symbol'"),
+    ],
+)
+def test_invalid_requests_raise_tool_error(tools, name, arguments, message):
+    with pytest.raises(ToolError, match=message):
+        tools.run(name, arguments)
+
+
+def test_every_schema_has_a_handler(tools):
+    for name in TOOL_NAMES:
+        assert callable(getattr(tools, f"_{name}"))
+
+
+# --- snapshot validation ------------------------------------------------------------
+
+
+def test_parse_snapshot_accepts_valid_files():
+    assert parse_snapshot({"files": {"a.py": "x = 1\n"}}) == {"a.py": "x = 1\n"}
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        None,
+        {},
+        {"files": []},
+        {"files": {"../secret": "x"}},
+        {"files": {"/etc/passwd": "x"}},
+        {"files": {"a//b.py": "x"}},
+        {"files": {"a\\b.py": "x"}},
+        {"files": {"a.py": 5}},
+        {"files": {"a.py": "x" * (MAX_SNAPSHOT_CHARS + 1)}},
+    ],
+)
+def test_parse_snapshot_rejects_bad_input(snapshot):
+    with pytest.raises(ValueError):
+        parse_snapshot(snapshot)

@@ -12,11 +12,12 @@ from httpx import HTTPError
 from ollama import Client, Message, ResponseError
 
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
+from .review.agent import run_agent_review
 from .review.diff_parser import LineReferenceMap, annotate_diff
 from .review.jobs import JobControl, ReviewFailure, ReviewJobs
 from .review.schema import BASE_FINDING_PROPERTIES
+from .review.tools import ReviewTools, parse_snapshot
 from .review.validation import parse_review
-
 
 PROMPT_PATH = (
     Path(__file__).resolve().parent
@@ -27,6 +28,7 @@ PROMPT_PATH = (
 REVIEW_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8")
 MAX_REVIEW_DIFF_CHARS = 64_000
 MAX_DEPENDENCIES_CHARS = 40_000
+MAX_REQUEST_BYTES = 1_000_000  # diff + dependencies + the agent code snapshot
 REVIEW_JOBS_PATH = "/review/jobs"
 JOB_PATH = re.compile(r"/review/jobs/([a-f0-9]{32})")
 JOB_MODEL_TIMEOUT = 240.0
@@ -273,10 +275,15 @@ def structured_review_prompt(
 
 def model_response(
     client, model, messages, *, field, output_schema, changed_files, line_references,
-    control=None,
+    control=None, tools=None,
 ) -> dict:
+    trace = None
     try:
-        if field == "review":
+        if field == "review" and tools is not None:
+            answer, trace = run_agent_review(
+                client, model, messages, tools, output_schema=output_schema, control=control,
+            )
+        elif field == "review":
             answer = run_review(client, model, messages, output_schema=output_schema, control=control)
         else:
             answer = run_chat(client, model, messages)
@@ -287,11 +294,13 @@ def model_response(
     if not reply:
         raise ReviewFailure("Ollama returned an empty response")
     if output_schema is None:
-        return {field: reply}
-
-    response = parse_review(reply, changed_files, line_references)
-    if response is None:
-        raise ReviewFailure("Ollama returned invalid review JSON")
+        response = {field: reply}
+    else:
+        response = parse_review(reply, changed_files, line_references)
+        if response is None:
+            raise ReviewFailure("Ollama returned invalid review JSON")
+    if trace is not None:
+        response["agent_trace"] = trace
     return response
 
 
@@ -373,9 +382,8 @@ def main() -> None:
             except ValueError:
                 self.send_error(400, "Invalid Content-Length")
                 return
-
-            if not 0 < length <= 320_000:
-                self.send_error(413, "Expected a body of up to 320000 bytes")
+            if not 0 < length <= MAX_REQUEST_BYTES:
+                self.send_error(413, f"Expected a body of up to {MAX_REQUEST_BYTES} bytes")
                 return
 
             try:
@@ -392,6 +400,7 @@ def main() -> None:
             changed_files: set[str] = set()
             line_references: LineReferenceMap = {}
 
+            tools: ReviewTools | None = None
             if self.path == "/chat":
                 messages = chat_messages(payload)
                 if messages is None:
@@ -432,6 +441,12 @@ def main() -> None:
                     else ""
                 )
 
+                if "snapshot" in payload:
+                    try:
+                        tools = ReviewTools(parse_snapshot(payload["snapshot"]), diff)
+                    except ValueError as error:
+                        self.send_error(400, str(error))
+                        return
                 review_format = payload.get("review_format", "text")
                 if review_format == "github_review":
                     try:
@@ -474,7 +489,7 @@ def main() -> None:
                 return model_response(
                     model_client, model, messages, field=field,
                     output_schema=output_schema, changed_files=changed_files,
-                    line_references=line_references, control=control,
+                    line_references=line_references, control=control, tools=tools,
                 )
 
             if self.path == REVIEW_JOBS_PATH:

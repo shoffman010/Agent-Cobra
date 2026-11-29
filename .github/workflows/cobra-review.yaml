@@ -39,13 +39,36 @@ jobs:
           gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" \
             > "$RUNNER_TEMP/pr.diff"
 
-      # This checks out trusted code from the repository's default branch.
-      # Do not change ref to the PR head SHA or PR branch.
-      - name: Checkout trusted scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out base branch (trusted code only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Extract dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gh auth setup-git
+          git fetch --no-tags origin "pull/$PR/head"
+          BASE_SHA=$(jq -r .baseRefOid "$RUNNER_TEMP/pr.json")
+          HEAD_SHA=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
+          python3 -I scripts/extract_dependencies.py "$BASE_SHA" "$HEAD_SHA" \
+            > "$RUNNER_TEMP/dependencies.md"
+
+      - name: Report review input sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## Review input"
+            printf 'Diff: %s bytes\n\n' "$(wc -c < "$RUNNER_TEMP/pr.diff" | tr -d '[:space:]')"
+            printf 'Dependency context: %s bytes\n\n' "$(wc -c < "$RUNNER_TEMP/dependencies.md" | tr -d '[:space:]')"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Request Cobra review
         env:
@@ -61,8 +84,10 @@ jobs:
           jq -n \
             --slurpfile pr "$RUNNER_TEMP/pr.json" \
             --rawfile diff "$RUNNER_TEMP/pr.diff" \
+            --rawfile dependencies "$RUNNER_TEMP/dependencies.md" \
             --arg repository "$GITHUB_REPOSITORY" \
             '{
+              review_format: "github_review",
               repository: $repository,
               pr_number: $pr[0].number,
               pr_title: $pr[0].title,
@@ -78,7 +103,8 @@ jobs:
               files: [$pr[0].files[].path],
               additions: $pr[0].additions,
               deletions: $pr[0].deletions,
-              diff: $diff
+              diff: $diff,
+              dependencies: $dependencies
             }' |
           curl --silent --show-error --fail --proto '=https' --max-time 110 \
             --header "Authorization: Bearer $COBRA_TOKEN" \
@@ -108,7 +134,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          jq -r '.body' "$RUNNER_TEMP/github-review.json" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Cobra review"
+            jq -r '.body' "$RUNNER_TEMP/github-review.json"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify PR has not changed
         env:

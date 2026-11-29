@@ -1,4 +1,4 @@
-.PHONY: init chat serve tunnel init-ci clean
+.PHONY: init chat serve tunnel init-ci clean test test-review
 
 UV_ENV = env -u OLLAMA_BASE_URL -u OLLAMA_MODEL -u COBRA_URL -u COBRA_TOKEN \
 	-u COBRA_CHAT_URL -u COBRA_CHAT_TOKEN uv run --env-file .env
@@ -37,6 +37,12 @@ init-ci:
 	$(call ensure_tool,uv)
 	$(call ensure_tool,gh)
 	@$(UV_ENV) python scripts/setup_ci.py --repo "$$REPO"
+
+test:
+	@uv run --no-env-file python -m pytest -q -s
+
+test-review:
+	@COBRA_LIVE_REVIEW=1 $(UV_ENV) python -m pytest -q -s tests/test_review.py::test_live_review
 
 clean:
 	@$(RM) -r __pycache__

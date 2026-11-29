@@ -214,6 +214,7 @@ def main() -> None:
     token = os.environ["COBRA_TOKEN"]
     if not token:
         raise ValueError("Set COBRA_TOKEN in .env")
+    allowed_repo = os.getenv("COBRA_REPO", "").strip().casefold()
     chat_token = os.getenv("COBRA_CHAT_TOKEN", "")
     if chat_token and compare_digest(chat_token.encode(), token.encode()):
         raise ValueError("Use different values for COBRA_CHAT_TOKEN and COBRA_TOKEN.")
@@ -264,6 +265,12 @@ def main() -> None:
             else:
                 if not isinstance(payload, dict):
                     self.send_error(400, "Expected a JSON object")
+                    return
+                repository = payload.get("repository")
+                if allowed_repo and (
+                    not isinstance(repository, str) or repository.casefold() != allowed_repo
+                ):
+                    self.send_error(403, "Repository is not allowed for review")
                     return
                 diff = payload.get("diff")
                 if not isinstance(diff, str) or not diff.strip():

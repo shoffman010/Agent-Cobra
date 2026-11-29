@@ -22,7 +22,12 @@ DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+    if args[0] == "diff":
+        args = ("diff", "--no-ext-diff", "--no-textconv", *args[1:])
+    return subprocess.run(
+        ["git", "--no-pager", "-c", "core.fsmonitor=false", *args],
+        capture_output=True, text=True, check=True,
+    ).stdout
 
 
 @cache

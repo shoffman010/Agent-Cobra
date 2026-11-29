@@ -13,6 +13,10 @@ def main() -> None:
     if not owner or not name or "/" in name:
         parser.error("expected --repo OWNER/REPO")
 
+    allowed_repo = os.getenv("COBRA_REPO", "").strip()
+    if allowed_repo and repo.casefold() != allowed_repo.casefold():
+        raise SystemExit("REPO must match COBRA_REPO in the host's .env.")
+
     url = os.environ.get("COBRA_URL", "")
     token = os.environ.get("COBRA_TOKEN", "")
     if not url or not token:

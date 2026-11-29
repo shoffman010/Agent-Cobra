@@ -1,0 +1,274 @@
+"""Read-only tools the review agent can call while it reviews a pull request.
+
+All tools work on a *snapshot*: the repository's text files at the PR's head commit,
+sent by the workflow together with the review request. Nothing here touches the
+host's disk, runs PR code, or makes network calls.
+"""
+import ast
+import fnmatch
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+
+MAX_SNAPSHOT_FILES = 2_000
+MAX_SNAPSHOT_CHARS = 600_000
+MAX_RESULT_CHARS = 4_000  # every tool result is cut to this size
+MAX_READ_LINES = 200
+MAX_GREP_HITS = 50
+MAX_LIST_FILES = 300
+MAX_DEFINITIONS = 3
+MAX_CALLERS = 20
+
+
+def _schema(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+_PATH = {"type": "string", "maxLength": 500, "description": "Repository-relative file path."}
+_SYMBOL = {"type": "string", "maxLength": 128, "description": "Unqualified Python name."}
+
+TOOL_SCHEMAS = [
+    _schema(
+        "list_files",
+        "List file paths in the PR's snapshot, optionally only under one directory.",
+        {"directory": {"type": "string", "maxLength": 500,
+                       "description": "Directory prefix such as 'src/agent_cobra'."}},
+        [],
+    ),
+    _schema(
+        "read_file",
+        f"Read numbered lines of a file as it is after the PR (at most {MAX_READ_LINES} lines).",
+        {
+            "path": _PATH,
+            "start_line": {"type": "integer", "minimum": 1},
+            "end_line": {"type": "integer", "minimum": 1},
+        },
+        ["path"],
+    ),
+    _schema(
+        "grep",
+        f"Find lines containing a plain-text string (case-sensitive, at most {MAX_GREP_HITS} hits).",
+        {
+            "text": {"type": "string", "maxLength": 200},
+            "path_glob": {"type": "string", "maxLength": 200,
+                          "description": "Optional filter such as 'src/*.py' or '*.md'."},
+        },
+        ["text"],
+    ),
+    _schema(
+        "find_callers",
+        "Find calls to a Python function or method across the snapshot.",
+        {"symbol": _SYMBOL},
+        ["symbol"],
+    ),
+    _schema(
+        "get_definition",
+        "Show the source of a Python function, method or class by name.",
+        {"symbol": _SYMBOL},
+        ["symbol"],
+    ),
+    _schema(
+        "get_diff",
+        "Show the PR diff for one changed file.",
+        {"path": _PATH},
+        ["path"],
+    ),
+]
+TOOL_NAMES = {schema["function"]["name"] for schema in TOOL_SCHEMAS}
+
+
+class ToolError(ValueError):
+    """A tool request the agent made was invalid; the message is shown to the model."""
+
+
+def parse_snapshot(value: object) -> dict[str, str]:
+    """Validate the `snapshot` field of a review request: {"files": {path: text}}."""
+    files = value.get("files") if isinstance(value, dict) else None
+    if not isinstance(files, dict) or len(files) > MAX_SNAPSHOT_FILES:
+        raise ValueError("Invalid snapshot")
+    total = 0
+    for path, text in files.items():
+        if not (isinstance(path, str) and isinstance(text, str) and _safe_path(path)):
+            raise ValueError("Invalid snapshot file")
+        total += len(text)
+    if total > MAX_SNAPSHOT_CHARS:
+        raise ValueError(f"Snapshot exceeds {MAX_SNAPSHOT_CHARS} characters")
+    return dict(files)
+
+
+def _safe_path(path: str) -> bool:
+    parts = path.split("/")
+    return (
+        0 < len(path) <= 500
+        and not path.startswith("/")
+        and "\\" not in path
+        and "\x00" not in path
+        and all(part not in ("", ".", "..") for part in parts)
+    )
+
+
+def _cap(text: str) -> str:
+    if len(text) <= MAX_RESULT_CHARS:
+        return text
+    return text[:MAX_RESULT_CHARS] + "\n[Result truncated]"
+
+
+def _string(arguments: Mapping, key: str, *, required: bool, limit: int) -> str | None:
+    value = arguments.get(key)
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or not value or len(value) > limit:
+        raise ToolError(f"'{key}' must be a non-empty string of at most {limit} characters.")
+    return value
+
+
+def _line(arguments: Mapping, key: str) -> int | None:
+    value = arguments.get(key)
+    if value is None:
+        return None
+    if isinstance(value, str) and value.isdigit():  # some models send numbers as strings
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ToolError(f"'{key}' must be a positive integer.")
+    return value
+
+
+def _symbol(arguments: Mapping) -> str:
+    symbol = _string(arguments, "symbol", required=True, limit=128)
+    if not symbol.isidentifier():
+        raise ToolError("'symbol' must be a plain Python name such as load_items.")
+    return symbol
+
+
+@dataclass
+class ReviewTools:
+    files: dict[str, str]
+    diff: str = ""
+    _trees: dict[str, ast.Module | None] = field(default_factory=dict, repr=False)
+
+    # --- dispatcher ---------------------------------------------------------
+
+    def run(self, name: str, arguments: object) -> str:
+        """Run one tool call. Raises ToolError for requests the model got wrong."""
+        if name not in TOOL_NAMES:
+            raise ToolError(f"Unknown tool '{name}'. Available: {', '.join(sorted(TOOL_NAMES))}.")
+        if not isinstance(arguments, Mapping):
+            raise ToolError("Tool arguments must be a JSON object.")
+        allowed = set(next(s for s in TOOL_SCHEMAS if s["function"]["name"] == name)
+                      ["function"]["parameters"]["properties"])
+        if extra := set(arguments) - allowed:
+            raise ToolError(f"Unexpected argument(s): {', '.join(sorted(map(str, extra)))}.")
+        handler: Callable[[Mapping], str] = getattr(self, f"_{name}")
+        return _cap(handler(arguments))
+
+    # --- tools --------------------------------------------------------------
+
+    def _list_files(self, arguments: Mapping) -> str:
+        directory = _string(arguments, "directory", required=False, limit=500)
+        prefix = directory.strip("/") + "/" if directory else ""
+        paths = sorted(p for p in self.files if p.startswith(prefix))
+        if not paths:
+            return f"No files under '{directory}'."
+        shown = paths[:MAX_LIST_FILES]
+        more = f"\n[{len(paths) - len(shown)} more files not shown]" if len(paths) > len(shown) else ""
+        return "\n".join(shown) + more
+
+    def _read_file(self, arguments: Mapping) -> str:
+        path = self._existing_path(arguments)
+        start = _line(arguments, "start_line") or 1
+        end = _line(arguments, "end_line") or start + MAX_READ_LINES - 1
+        if end < start:
+            raise ToolError("'end_line' must not be before 'start_line'.")
+        end = min(end, start + MAX_READ_LINES - 1)
+        lines = self.files[path].splitlines()
+        if start > len(lines):
+            return f"{path} has only {len(lines)} lines."
+        chosen = lines[start - 1 : end]
+        body = "\n".join(f"{number}: {text}" for number, text in enumerate(chosen, start))
+        return f"{path} lines {start}-{start + len(chosen) - 1} of {len(lines)}:\n{body}"
+
+    def _grep(self, arguments: Mapping) -> str:
+        text = _string(arguments, "text", required=True, limit=200)
+        glob = _string(arguments, "path_glob", required=False, limit=200)
+        hits = []
+        for path in sorted(self.files):
+            if glob and not fnmatch.fnmatch(path, glob):
+                continue
+            for number, line in enumerate(self.files[path].splitlines(), 1):
+                if text in line:
+                    hits.append(f"{path}:{number}: {line.strip()[:200]}")
+                    if len(hits) == MAX_GREP_HITS:
+                        return "\n".join(hits) + f"\n[Stopped after {MAX_GREP_HITS} hits]"
+        return "\n".join(hits) or f"No lines contain '{text}'."
+
+    def _find_callers(self, arguments: Mapping) -> str:
+        symbol = _symbol(arguments)
+        hits = []
+        for path, tree in self._python_trees():
+            lines = self.files[path].splitlines()
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+                if name == symbol:
+                    hits.append(f"{path}:{node.lineno}: {lines[node.lineno - 1].strip()[:200]}")
+        hits.sort()
+        if not hits:
+            return f"No calls to {symbol} found."
+        more = f"\n[{len(hits) - MAX_CALLERS} more calls not shown]" if len(hits) > MAX_CALLERS else ""
+        return "\n".join(hits[:MAX_CALLERS]) + more
+
+    def _get_definition(self, arguments: Mapping) -> str:
+        symbol = _symbol(arguments)
+        kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        found = []
+        for path, tree in self._python_trees():
+            lines = self.files[path].splitlines()
+            for node in ast.walk(tree):
+                if isinstance(node, kinds) and node.name == symbol:
+                    start = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+                    source = "\n".join(lines[start - 1 : node.end_lineno])
+                    found.append(f"{path} lines {start}-{node.end_lineno}:\n{source}")
+                    if len(found) == MAX_DEFINITIONS:
+                        return "\n\n".join(found)
+        return "\n\n".join(found) or f"No definition of {symbol} found."
+
+    def _get_diff(self, arguments: Mapping) -> str:
+        path = _string(arguments, "path", required=True, limit=500)
+        for section in self.diff.split("diff --git ")[1:]:
+            header = section.split("\n", 1)[0]
+            if header.endswith(f" b/{path}") or header.startswith(f"a/{path} "):
+                return "diff --git " + section
+        return f"{path} is not changed in this PR."
+
+    # --- helpers ------------------------------------------------------------
+
+    def _existing_path(self, arguments: Mapping) -> str:
+        path = _string(arguments, "path", required=True, limit=500)
+        if path not in self.files:
+            raise ToolError(f"'{path}' is not in the snapshot. Use list_files to see paths.")
+        return path
+
+    def _python_trees(self):
+        for path in sorted(self.files):
+            if not path.endswith(".py"):
+                continue
+            if path not in self._trees:
+                try:
+                    self._trees[path] = ast.parse(self.files[path])
+                except (SyntaxError, ValueError, RecursionError):
+                    self._trees[path] = None
+            if self._trees[path] is not None:
+                yield path, self._trees[path]

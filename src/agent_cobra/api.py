@@ -9,9 +9,10 @@ from httpx import HTTPError
 from ollama import Client, Message, ResponseError
 
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
+from .review.agent import run_agent_review
 from .review.schema import BASE_FINDING_PROPERTIES, SIDES
+from .review.tools import ReviewTools, parse_snapshot
 from .review.validation import parse_review
-
 
 PROMPT_PATH = (
     Path(__file__).resolve().parent
@@ -21,6 +22,7 @@ PROMPT_PATH = (
 
 REVIEW_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8")
 MAX_REVIEW_DIFF_CHARS = 64_000
+MAX_REQUEST_BYTES = 1_000_000  # diff + dependencies + the agent's code snapshot
 
 
 def finding_schema() -> dict:
@@ -240,8 +242,8 @@ def main() -> None:
             except ValueError:
                 self.send_error(400, "Invalid Content-Length")
                 return
-            if not 0 < length <= 320_000:
-                self.send_error(413, "Expected a body of up to 320000 bytes")
+            if not 0 < length <= MAX_REQUEST_BYTES:
+                self.send_error(413, f"Expected a body of up to {MAX_REQUEST_BYTES} bytes")
                 return
 
             try:
@@ -256,6 +258,7 @@ def main() -> None:
 
             output_schema = None
             changed_files: set[str] = set()
+            tools: ReviewTools | None = None
             if self.path == "/chat":
                 messages = chat_messages(payload)
                 if messages is None:
@@ -281,6 +284,12 @@ def main() -> None:
                     return
                 dependencies = payload.get("dependencies")
                 dependencies = dependencies[:40_000] if isinstance(dependencies, str) else ""
+                if "snapshot" in payload:  # code snapshot sent: review with the tool agent
+                    try:
+                        tools = ReviewTools(parse_snapshot(payload["snapshot"]), diff)
+                    except ValueError as error:
+                        self.send_error(400, str(error))
+                        return
                 review_format = payload.get("review_format", "text")
                 if review_format == "github_review":
                     try:
@@ -316,8 +325,13 @@ def main() -> None:
                     return
                 field = "review"
 
+            trace: list[dict] | None = None
             try:
-                if self.path == "/review":
+                if self.path == "/review" and tools is not None:
+                    answer, trace = run_agent_review(
+                        client, model, messages, tools, output_schema=output_schema
+                    )
+                elif self.path == "/review":
                     answer = run_review(
                         client, model, messages, output_schema=output_schema
                     )
@@ -341,6 +355,8 @@ def main() -> None:
                     return
             else:
                 response = {field: reply}
+            if trace is not None:
+                response["agent_trace"] = trace  # which tools the agent chose, for the summary
 
             body = json.dumps(response, ensure_ascii=False).encode("utf-8")
             self.send_response(200)

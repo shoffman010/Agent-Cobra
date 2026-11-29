@@ -14,6 +14,7 @@ COBRA_ROOT = Path(__file__).resolve().parents[1]
 CI_FILES = (
     ".github/workflows/cobra-review.yaml",
     "scripts/extract_dependencies.py",
+    "scripts/build_snapshot.py",
     "scripts/prepare_github_review.py",
 )
 REPO_NAME = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")

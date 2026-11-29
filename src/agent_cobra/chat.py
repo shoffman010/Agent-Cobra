@@ -6,7 +6,7 @@ import httpx
 from ollama import Client, ResponseError
 
 
-MAX_REMOTE_MESSAGES = 19
+MAX_REMOTE_MESSAGES = 0
 
 
 def ollama_client() -> Client:

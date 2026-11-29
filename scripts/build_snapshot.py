@@ -19,15 +19,6 @@ MAX_TOTAL_CHARS = 500_000  # below the API's snapshot limit (600 000)
 MAX_FILES = 2_000
 
 
-def git(*args: str) -> bytes:
-    return subprocess.run(["git", *args], capture_output=True, check=True).stdout
-
-
-def wanted(path: str) -> bool:
-    name = path.rsplit("/", 1)[-1]
-    return name not in SKIP_NAMES and (name in TEXT_NAMES or name.endswith(TEXT_SUFFIXES))
-
-
 def main() -> None:
     commit = sys.argv[1]
     # Each entry: "<mode> blob <sha> <size>\t<path>", NUL-separated.
@@ -58,6 +49,15 @@ def main() -> None:
         total += len(text)
 
     json.dump({"files": files}, sys.stdout, ensure_ascii=False)
+
+
+def wanted(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return name not in SKIP_NAMES and (name in TEXT_NAMES or name.endswith(TEXT_SUFFIXES))
+
+
+def git(*args: str) -> bytes:
+    return subprocess.run(["git", *args], capture_output=True, check=True).stdout
 
 
 if __name__ == "__main__":

@@ -22,73 +22,6 @@ _CATEGORIES = set(BASE_FINDING_PROPERTIES["category"]["enum"])
 _SEVERITIES = set(BASE_FINDING_PROPERTIES["severity"]["enum"])
 
 
-def _normalize_finding(
-    finding: object,
-    changed_files: set[str],
-    line_references: Mapping[tuple[str, str], tuple[int, str]],
-) -> dict | None:
-    """Validate one LLM finding and convert line_ref to GitHub coordinates."""
-    if not isinstance(finding, dict):
-        return None
-
-    expected_keys = set(BASE_FINDING_PROPERTIES) | {"path", "line_ref"}
-    if set(finding) != expected_keys:
-        return None
-
-    for key, maximum in _STRING_LIMITS.items():
-        value = finding.get(key)
-        if not isinstance(value, str) or len(value) > maximum:
-            return None
-
-    if not finding["title"].strip() or not finding["message"].strip():
-        return None
-
-    # Check the type first: unhashable values (lists, dicts) would raise
-    # TypeError on set membership and abort the whole review.
-    category = finding.get("category")
-    if not isinstance(category, str) or category not in _CATEGORIES:
-        return None
-
-    severity = finding.get("severity")
-    if not isinstance(severity, str) or severity not in _SEVERITIES:
-        return None
-
-    confidence = finding.get("confidence")
-    if (
-        isinstance(confidence, bool)
-        or not isinstance(confidence, (int, float))
-        or not 0 <= confidence <= 1
-    ):
-        return None
-
-    path = finding.get("path")
-    if (
-        not isinstance(path, str)
-        or not path
-        or len(path) > 1000
-        or path not in changed_files
-    ):
-        return None
-
-    line_ref = finding.get("line_ref")
-    if not isinstance(line_ref, str) or not _LINE_REF_RE.fullmatch(line_ref):
-        return None
-
-    coordinates = line_references.get((path, line_ref))
-    if coordinates is None:
-        return None
-
-    line, side = coordinates
-    if type(line) is not int or line < 1 or side not in {"LEFT", "RIGHT"}:
-        return None
-
-    normalized = dict(finding)
-    normalized.pop("line_ref")
-    normalized["line"] = line
-    normalized["side"] = side
-    return normalized
-
-
 def parse_review(
     content: str,
     changed_files: set[str],
@@ -154,3 +87,70 @@ def parse_review(
         "review": review_text,
         "inline_findings": valid_findings,
     }
+
+
+def _normalize_finding(
+    finding: object,
+    changed_files: set[str],
+    line_references: Mapping[tuple[str, str], tuple[int, str]],
+) -> dict | None:
+    """Validate one LLM finding and convert line_ref to GitHub coordinates."""
+    if not isinstance(finding, dict):
+        return None
+
+    expected_keys = set(BASE_FINDING_PROPERTIES) | {"path", "line_ref"}
+    if set(finding) != expected_keys:
+        return None
+
+    for key, maximum in _STRING_LIMITS.items():
+        value = finding.get(key)
+        if not isinstance(value, str) or len(value) > maximum:
+            return None
+
+    if not finding["title"].strip() or not finding["message"].strip():
+        return None
+
+    # Check the type first: unhashable values (lists, dicts) would raise
+    # TypeError on set membership and abort the whole review.
+    category = finding.get("category")
+    if not isinstance(category, str) or category not in _CATEGORIES:
+        return None
+
+    severity = finding.get("severity")
+    if not isinstance(severity, str) or severity not in _SEVERITIES:
+        return None
+
+    confidence = finding.get("confidence")
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not 0 <= confidence <= 1
+    ):
+        return None
+
+    path = finding.get("path")
+    if (
+        not isinstance(path, str)
+        or not path
+        or len(path) > 1000
+        or path not in changed_files
+    ):
+        return None
+
+    line_ref = finding.get("line_ref")
+    if not isinstance(line_ref, str) or not _LINE_REF_RE.fullmatch(line_ref):
+        return None
+
+    coordinates = line_references.get((path, line_ref))
+    if coordinates is None:
+        return None
+
+    line, side = coordinates
+    if type(line) is not int or line < 1 or side not in {"LEFT", "RIGHT"}:
+        return None
+
+    normalized = dict(finding)
+    normalized.pop("line_ref")
+    normalized["line"] = line
+    normalized["side"] = side
+    return normalized

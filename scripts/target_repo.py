@@ -24,61 +24,30 @@ CI_FILES = (
 REPO_NAME = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 
 
-def git_environment() -> dict[str, str]:
-    # Git and the extractor do not need the host's credentials or .env values.
-    environment = {
-        key: os.environ[key]
-        for key in ("PATH", "SYSTEMROOT")
-        if key in os.environ
-    }
-    environment.update(
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_NO_LAZY_FETCH="1",
-        GIT_NO_REPLACE_OBJECTS="1",
-    )
-    return environment
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("install", "review"))
+    parser.add_argument("--target", required=True, type=Path)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--base", default="HEAD~1")
+    parser.add_argument("--head", default="HEAD")
+    args = parser.parse_args()
 
-
-def target_git(target: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "--no-pager", "-c", "core.fsmonitor=false", *args],
-        cwd=target,
-        env=git_environment(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=check,
-        timeout=30,
-    )
-
-
-def github_origin(target: Path) -> str | None:
-    result = target_git(target, "config", "--get", "remote.origin.url", check=False)
-    if result.returncode == 1:
-        return None
-    result.check_returncode()
-    origin = result.stdout.strip()
-    if origin.startswith("git@github.com:"):
-        return origin.removeprefix("git@github.com:").removesuffix(".git").casefold()
-    url = urlsplit(origin)
-    if url.scheme in ("https", "ssh") and url.hostname == "github.com":
-        return url.path.strip("/").removesuffix(".git").casefold()
-    return ""
-
-
-def validate_target(target: Path, repository: str, *, require_origin: bool) -> None:
-    if not REPO_NAME.fullmatch(repository):
-        raise ValueError("Set REPO to a GitHub repository in OWNER/REPO form.")
-    if not target.is_dir():
-        raise ValueError("TARGET must be an existing Git checkout.")
-    root = Path(target_git(target, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
-    if target != root:
-        raise ValueError("Set TARGET to the root of the Git checkout.")
-    origin = github_origin(target)
-    if (require_origin or origin is not None) and origin != repository.casefold():
-        raise ValueError("TARGET's GitHub origin does not match REPO.")
+    try:
+        target = args.target.resolve()
+        if args.action == "install":
+            installed = install_ci(target, args.repo)
+            if installed:
+                print("Installed:\n" + "\n".join(installed))
+            else:
+                print("Cobra's workflow and scripts are already installed.")
+        else:
+            payload = preview_payload(target, args.repo, args.base, args.head)
+            print(request_review(payload))
+    except subprocess.CalledProcessError:
+        raise SystemExit("Could not read the selected Git checkout or commits.") from None
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        raise SystemExit(str(error)) from None
 
 
 def install_ci(target: Path, repository: str) -> list[str]:
@@ -141,30 +110,61 @@ def request_review(payload: dict[str, str]) -> str:
     return review
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "review"))
-    parser.add_argument("--target", required=True, type=Path)
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--base", default="HEAD~1")
-    parser.add_argument("--head", default="HEAD")
-    args = parser.parse_args()
+def validate_target(target: Path, repository: str, *, require_origin: bool) -> None:
+    if not REPO_NAME.fullmatch(repository):
+        raise ValueError("Set REPO to a GitHub repository in OWNER/REPO form.")
+    if not target.is_dir():
+        raise ValueError("TARGET must be an existing Git checkout.")
+    root = Path(target_git(target, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+    if target != root:
+        raise ValueError("Set TARGET to the root of the Git checkout.")
+    origin = github_origin(target)
+    if (require_origin or origin is not None) and origin != repository.casefold():
+        raise ValueError("TARGET's GitHub origin does not match REPO.")
 
-    try:
-        target = args.target.resolve()
-        if args.action == "install":
-            installed = install_ci(target, args.repo)
-            if installed:
-                print("Installed:\n" + "\n".join(installed))
-            else:
-                print("Cobra's workflow and scripts are already installed.")
-        else:
-            payload = preview_payload(target, args.repo, args.base, args.head)
-            print(request_review(payload))
-    except subprocess.CalledProcessError:
-        raise SystemExit("Could not read the selected Git checkout or commits.") from None
-    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
-        raise SystemExit(str(error)) from None
+
+def github_origin(target: Path) -> str | None:
+    result = target_git(target, "config", "--get", "remote.origin.url", check=False)
+    if result.returncode == 1:
+        return None
+    result.check_returncode()
+    origin = result.stdout.strip()
+    if origin.startswith("git@github.com:"):
+        return origin.removeprefix("git@github.com:").removesuffix(".git").casefold()
+    url = urlsplit(origin)
+    if url.scheme in ("https", "ssh") and url.hostname == "github.com":
+        return url.path.strip("/").removesuffix(".git").casefold()
+    return ""
+
+
+def target_git(target: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "--no-pager", "-c", "core.fsmonitor=false", *args],
+        cwd=target,
+        env=git_environment(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=check,
+        timeout=30,
+    )
+
+
+def git_environment() -> dict[str, str]:
+    # Git and the extractor do not need the host's credentials or .env values.
+    environment = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT")
+        if key in os.environ
+    }
+    environment.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_NO_LAZY_FETCH="1",
+        GIT_NO_REPLACE_OBJECTS="1",
+    )
+    return environment
 
 
 if __name__ == "__main__":

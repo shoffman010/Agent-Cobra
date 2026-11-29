@@ -1,0 +1,139 @@
+"""Run model calls and convert their replies into Cobra review results."""
+
+from collections.abc import Callable
+
+from httpx import HTTPError
+from ollama import Client, Message, ResponseError
+
+from .agent import run_agent_review
+from .jobs import JobControl, ReviewFailure
+from .request import PreparedReview
+from .schema import REVIEW_SCHEMA
+from .validation import parse_review
+
+
+FIND_CALLERS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "find_callers",
+        "description": (
+            "Find call sites for a Python function in this PR's source snapshot. "
+            "Use returned code as evidence and report missing caller context."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "The unqualified name of the Python function.",
+                    "maxLength": 128,
+                },
+            },
+            "required": ["symbol"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def run_prepared_review(
+    client: Client,
+    model: str,
+    review: PreparedReview,
+    control: JobControl | None = None,
+) -> dict:
+    schema = REVIEW_SCHEMA if review.structured else None
+    trace = None
+    try:
+        if review.tools is None:
+            answer = run_review(
+                client, model, review.messages, output_schema=schema, control=control,
+            )
+        else:
+            answer, trace = run_agent_review(
+                client, model, review.messages, review.tools,
+                output_schema=schema, control=control,
+            )
+    except (ConnectionError, HTTPError, ResponseError, ValueError):
+        raise ReviewFailure("Ollama request failed") from None
+
+    reply = reply_text(answer)
+    if review.structured:
+        response = parse_review(reply, review.changed_files, review.line_references)
+        if response is None:
+            raise ReviewFailure("Ollama returned invalid review JSON")
+    else:
+        response = {"review": reply}
+
+    if trace is not None:
+        response["agent_trace"] = trace
+    return response
+
+
+def run_review(
+    client: Client,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    find_callers: Callable[[str], str | None] | None = None,
+    output_schema: dict | None = None,
+    control: JobControl | None = None,
+) -> Message:
+    options = {"num_ctx": 32_768}
+    if output_schema is not None:
+        options.update(temperature=0, num_predict=4096)
+
+    def call_model(history, **kwargs) -> Message:
+        if control is not None:
+            control.check()
+        reply = client.chat(
+            model=model, messages=history, options=options, format=output_schema, **kwargs
+        ).message
+        if control is not None:
+            control.check()
+        return reply
+
+    if find_callers is None:
+        return call_model(messages)
+
+    answer = call_model(messages, tools=[FIND_CALLERS_TOOL])
+    if not answer.tool_calls:
+        return answer
+    if len(answer.tool_calls) > 3:
+        raise ValueError("Review requested more than three tool calls")
+
+    history: list[Message | dict[str, str]] = [*messages, answer]
+    for call in answer.tool_calls:
+        if control is not None:
+            control.check()
+        name = call.function.name
+        arguments = call.function.arguments
+        symbol = arguments.get("symbol")
+
+        if (
+            name != "find_callers"
+            or arguments.keys() != {"symbol"}
+            or not isinstance(symbol, str)
+            or len(symbol) > 128
+            or not symbol.isidentifier()
+        ):
+            result = "Tool request rejected. No caller evidence was retrieved."
+        else:
+            result = find_callers(symbol) or f"No caller context available for {symbol}."
+            if len(result) > 4_000:
+                result = result[:4_000] + "\n[Caller context truncated]"
+
+        history.append(Message(role="tool", tool_name=name, content=result))
+
+    final = call_model(history)
+    if final.tool_calls:
+        raise ValueError("Review requested a tool after the tool round ended")
+
+    return final
+
+
+def reply_text(answer: Message) -> str:
+    reply = (answer.content or "").strip()
+    if not reply:
+        raise ReviewFailure("Ollama returned an empty response")
+    return reply

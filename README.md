@@ -3,11 +3,15 @@
 An Agentware hackathon for exploring how an AI agent can assist
 with GitHub development workflows with explicit controls on tool use.
 
-## Repository layout
+## Where to start reading
 
-- `src/agent_cobra/` contains the Ollama chat and HTTP review service.
-- `scripts/` contains local setup and GitHub secret configuration.
-- `.github/workflows/` contains the review and secret-scanning workflows.
+| Entry point | Follow the flow |
+| --- | --- |
+| `Makefile` and `cobra.ps1` | Set up the checkout, run the host, and connect a repository. |
+| `.github/workflows/cobra-review.yaml` | Fetch PR evidence, submit and poll for a review, then validate and publish the result. |
+| `src/agent_cobra/api.py` | Authenticate and route the request. Follow a review into `review/request.py`, `review/jobs.py`, then `review/runner.py`. |
+| `scripts/` | Local setup and standalone workflow commands. The publisher rechecks model findings before GitHub receives them. |
+| `tests/` | Run `make test` for concise traces of the queue, context assembly, and publishing checks. |
 
 ## Run a PR review
 
@@ -149,9 +153,8 @@ installed in another repo, update its workflow and copy
 
 Run `make test-review` with the host's HTTPS base URL in `COBRA_URL` and its
 review token in `COBRA_TOKEN` in your local `.env`. The test sends a fixture to
-the host's background review endpoint and prints formatted JSON with the overall
-`review` and `inline_findings`. This mode only needs
-Ollama running on the host. If the host has a repo binding, set the same
+the host's background review endpoint and prints a short review preview and
+inline-finding count. Ollama runs on the host. If the host has a repo binding, set the same
 `COBRA_REPO` in the test client's `.env`. Leave `COBRA_URL` blank to test
 against local Ollama.
 

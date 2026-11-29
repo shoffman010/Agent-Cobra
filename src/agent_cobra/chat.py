@@ -9,26 +9,6 @@ from ollama import Client, ResponseError
 MAX_REMOTE_MESSAGES = 19
 
 
-def ollama_client(*, timeout: float = 90.0) -> Client:
-    return Client(host=os.environ["OLLAMA_BASE_URL"], timeout=timeout)
-
-
-def remote_reply(url: str, token: str, messages: list[dict[str, str]]) -> str:
-    response = httpx.post(
-        f"{url.rstrip('/')}/chat",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"messages": messages},
-        timeout=100.0,
-        follow_redirects=False,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    answer = payload.get("reply") if isinstance(payload, dict) else None
-    if not isinstance(answer, str):
-        raise ValueError("Expected a chat reply")
-    return answer
-
-
 def main() -> None:
     remote_url = os.getenv("COBRA_CHAT_URL", "").strip()
     if remote_url:
@@ -86,6 +66,26 @@ def main() -> None:
             continue
         messages = [*turn, {"role": "assistant", "content": answer}]
         print(f"Cobra: {answer}")
+
+
+def ollama_client(*, timeout: float = 90.0) -> Client:
+    return Client(host=os.environ["OLLAMA_BASE_URL"], timeout=timeout)
+
+
+def remote_reply(url: str, token: str, messages: list[dict[str, str]]) -> str:
+    response = httpx.post(
+        f"{url.rstrip('/')}/chat",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"messages": messages},
+        timeout=100.0,
+        follow_redirects=False,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    answer = payload.get("reply") if isinstance(payload, dict) else None
+    if not isinstance(answer, str):
+        raise ValueError("Expected a chat reply")
+    return answer
 
 
 if __name__ == "__main__":

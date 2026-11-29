@@ -21,93 +21,39 @@ HELPER_DEPTH = 2  # how many levels of same-file helpers to follow
 DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
-def git(*args: str) -> str:
-    if args[0] == "diff":
-        args = ("diff", "--no-ext-diff", "--no-textconv", *args[1:])
-    return subprocess.run(
-        ["git", "--no-pager", "-c", "core.fsmonitor=false", *args],
-        capture_output=True, text=True, check=True,
-    ).stdout
+def main() -> None:
+    base, head = sys.argv[1], sys.argv[2]
+    # --no-renames: a moved file shows as deleted + added, so old-path users are still found.
+    changed = set(git("diff", "--name-only", "--no-renames", f"{base}...{head}").split())
+    merge_base = git("merge-base", base, head).strip()  # the "before" version the PR diff uses
 
-
-@cache
-def read(commit: str, path: str) -> str | None:
-    try:
-        return git("show", f"{commit}:{path}")
-    except subprocess.CalledProcessError:
-        return None  # not a file in this repo
-
-
-def first_existing(commit: str, paths: list[str]) -> str | None:
-    return next((p for p in paths if read(commit, p) is not None), None)
-
-
-# --- imports ---------------------------------------------------------------
-
-
-def local_imports(path: str, source: str) -> list[tuple[list[str], list[str] | None]]:
-    """For each import: possible repo paths, and the imported names (None = whole module)."""
-    result = []
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.ImportFrom):  # from .chat import a, b
-            module, level = node.module or "", node.level
-            names = [alias.name for alias in node.names]
-        elif isinstance(node, ast.Import):  # import agent_cobra.chat
-            module, level, names = node.names[0].name, 0, None
-        else:
+    found: dict[str, str] = {}
+    callers: dict[str, str] = {}
+    for path in sorted(changed):
+        if path.endswith(".py"):
+            add_removed(merge_base, head, path, callers)  # deleted code that's still used
+        source = read(head, path) if path.endswith(".py") else None
+        if not source:
             continue
-        name = module.replace(".", "/")
-        if level:  # relative import: from .chat import x
-            folder = "/".join(path.split("/")[:-level])
-            name = f"{folder}/{name}" if name else folder
-            paths = [f"{name}.py", f"{name}/__init__.py"]
-        else:  # absolute import: from agent_cobra.chat import x
-            paths = [f"src/{name}.py", f"{name}.py", f"src/{name}/__init__.py"]
-        result.append((paths, names))
-    return result
+        try:
+            tree = ast.parse(source)
+            imports = local_imports(path, source)
+        except SyntaxError:
+            continue
+        for paths, names in imports:
+            add_import(head, changed, paths, names, found)
+        add_callers(base, head, path, tree, callers)
 
+    blocks = [f"### {title}\n```python\n{code}\n```\n" for title, code in found.items()]
+    blocks += [f"### {title}\n```text\n{lines}\n```\n" for title, lines in callers.items()]
 
-def package_dirs(paths: list[str]) -> list[str]:
-    """Folders that could hold submodules, e.g. src/agent_cobra for 'from agent_cobra import chat'."""
-    return [p.removesuffix("/__init__.py") if p.endswith("/__init__.py") else p.removesuffix(".py")
-            for p in paths]
-
-
-# --- picking code out of a file ---------------------------------------------
-
-
-def top_level_names(node: ast.stmt) -> list[str]:
-    if isinstance(node, DEFINITIONS):
-        return [node.name]
-    if isinstance(node, ast.Assign):  # MAX = 19
-        return [t.id for t in node.targets if isinstance(t, ast.Name)]
-    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):  # MAX: int = 19
-        return [node.target.id]
-    return []
-
-
-def pick(source: str, names: set[str]) -> str:
-    """The named top-level definitions, plus same-file helpers they use."""
-    tree = ast.parse(source)
-    defs = {name: node for node in tree.body for name in top_level_names(node)}
-
-    wanted = {n for n in names if n in defs}
-    frontier = set(wanted)
-    for _ in range(HELPER_DEPTH):  # follow helpers: wanted -> what they use -> ...
-        used = {n.id for name in frontier for n in ast.walk(defs[name]) if isinstance(n, ast.Name)}
-        frontier = (used & defs.keys()) - wanted
-        if not frontier:
+    total = 0
+    for block in blocks:
+        if total + len(block) > MAX_CHARS:
+            print("(more context omitted: size limit)")
             break
-        wanted |= frontier
-
-    lines = source.splitlines()
-    parts = []
-    for node in tree.body:  # keep file order
-        if any(n in wanted for n in top_level_names(node)):
-            decorators = getattr(node, "decorator_list", [])
-            start = decorators[0].lineno if decorators else node.lineno  # include @decorators
-            parts.append("\n".join(lines[start - 1 : node.end_lineno]))
-    return "\n\n".join(parts)
+        print(block)
+        total += len(block)
 
 
 def add_import(head: str, changed: set[str], paths: list[str], names: list[str] | None,
@@ -142,46 +88,66 @@ def add_import(head: str, changed: set[str], paths: list[str], names: list[str] 
                 break
 
 
-# --- callers of changed functions -------------------------------------------
+def local_imports(path: str, source: str) -> list[tuple[list[str], list[str] | None]]:
+    """For each import: possible repo paths, and the imported names (None = whole module)."""
+    result = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):  # from .chat import a, b
+            module, level = node.module or "", node.level
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.Import):  # import agent_cobra.chat
+            module, level, names = node.names[0].name, 0, None
+        else:
+            continue
+        name = module.replace(".", "/")
+        if level:  # relative import: from .chat import x
+            folder = "/".join(path.split("/")[:-level])
+            name = f"{folder}/{name}" if name else folder
+            paths = [f"{name}.py", f"{name}/__init__.py"]
+        else:  # absolute import: from agent_cobra.chat import x
+            paths = [f"src/{name}.py", f"{name}.py", f"src/{name}/__init__.py"]
+        result.append((paths, names))
+    return result
 
 
-def changed_ranges(base: str, head: str, path: str) -> list[tuple[int, int]]:
-    """Line ranges in the new version of `path` that the PR touched."""
-    diff = git("diff", "-U0", f"{base}...{head}", "--", path)
-    ranges = []
-    for match in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", diff, re.MULTILINE):
-        start, count = int(match[1]), int(match[2] or 1)
-        # A pure deletion (count 0) sits between lines; treat it as touching the next line.
-        ranges.append((start, start + max(count, 1) - 1))
-    return ranges
+def package_dirs(paths: list[str]) -> list[str]:
+    """Folders that could hold submodules, e.g. src/agent_cobra for 'from agent_cobra import chat'."""
+    return [p.removesuffix("/__init__.py") if p.endswith("/__init__.py") else p.removesuffix(".py")
+            for p in paths]
 
 
-def imports_name(head: str, caller: str, target: str, name: str) -> bool:
-    """Does `caller` import `name` from the file `target`? Filters out same-named functions."""
-    source = read(head, caller)
-    try:
-        imports = local_imports(caller, source) if source else []
-    except SyntaxError:
-        return False
-    for paths, names in imports:
-        if target in paths and (names is None or name in names or "*" in names):
-            return True  # from .app import run / import pkg.app / from .app import *
-        submodules = [f"{d}/{n}.py" for d in package_dirs(paths) for n in names or []]
-        if target in submodules:
-            return True  # from pkg import app  ->  app.run()
-    return False
+def pick(source: str, names: set[str]) -> str:
+    """The named top-level definitions, plus same-file helpers they use."""
+    tree = ast.parse(source)
+    defs = {name: node for node in tree.body for name in top_level_names(node)}
+
+    wanted = {n for n in names if n in defs}
+    frontier = set(wanted)
+    for _ in range(HELPER_DEPTH):  # follow helpers: wanted -> what they use -> ...
+        used = {n.id for name in frontier for n in ast.walk(defs[name]) if isinstance(n, ast.Name)}
+        frontier = (used & defs.keys()) - wanted
+        if not frontier:
+            break
+        wanted |= frontier
+
+    lines = source.splitlines()
+    parts = []
+    for node in tree.body:  # keep file order
+        if any(n in wanted for n in top_level_names(node)):
+            decorators = getattr(node, "decorator_list", [])
+            start = decorators[0].lineno if decorators else node.lineno  # include @decorators
+            parts.append("\n".join(lines[start - 1 : node.end_lineno]))
+    return "\n\n".join(parts)
 
 
-def users(head: str, path: str, name: str) -> list[str]:
-    """Lines in other files (at `head`) that use `name` imported from the file `path`."""
-    try:
-        hits = git("grep", "-n", "-w", "-e", name, head, "--", "*.py").splitlines()
-    except subprocess.CalledProcessError:
-        return []  # git grep exits 1 when nothing matches
-    hits = [h.removeprefix(f"{head}:") for h in hits]
-    return [h for h in hits
-            if not h.startswith(f"{path}:")
-            and imports_name(head, h.split(":", 1)[0], path, name)][:MAX_CALLERS]
+def top_level_names(node: ast.stmt) -> list[str]:
+    if isinstance(node, DEFINITIONS):
+        return [node.name]
+    if isinstance(node, ast.Assign):  # MAX = 19
+        return [t.id for t in node.targets if isinstance(t, ast.Name)]
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):  # MAX: int = 19
+        return [node.target.id]
+    return []
 
 
 def add_callers(base: str, head: str, path: str, tree: ast.Module,
@@ -214,42 +180,64 @@ def add_removed(old_commit: str, head: str, path: str, callers: dict[str, str]) 
             callers[f"Still uses {node.name} ({where} {path})"] = "\n".join(hits)
 
 
-# --- main -------------------------------------------------------------------
+def users(head: str, path: str, name: str) -> list[str]:
+    """Lines in other files (at `head`) that use `name` imported from the file `path`."""
+    try:
+        hits = git("grep", "-n", "-w", "-e", name, head, "--", "*.py").splitlines()
+    except subprocess.CalledProcessError:
+        return []  # git grep exits 1 when nothing matches
+    hits = [h.removeprefix(f"{head}:") for h in hits]
+    return [h for h in hits
+            if not h.startswith(f"{path}:")
+            and imports_name(head, h.split(":", 1)[0], path, name)][:MAX_CALLERS]
 
 
-def main() -> None:
-    base, head = sys.argv[1], sys.argv[2]
-    # --no-renames: a moved file shows as deleted + added, so old-path users are still found.
-    changed = set(git("diff", "--name-only", "--no-renames", f"{base}...{head}").split())
-    merge_base = git("merge-base", base, head).strip()  # the "before" version the PR diff uses
+def imports_name(head: str, caller: str, target: str, name: str) -> bool:
+    """Does `caller` import `name` from the file `target`? Filters out same-named functions."""
+    source = read(head, caller)
+    try:
+        imports = local_imports(caller, source) if source else []
+    except SyntaxError:
+        return False
+    for paths, names in imports:
+        if target in paths and (names is None or name in names or "*" in names):
+            return True  # from .app import run / import pkg.app / from .app import *
+        submodules = [f"{d}/{n}.py" for d in package_dirs(paths) for n in names or []]
+        if target in submodules:
+            return True  # from pkg import app  ->  app.run()
+    return False
 
-    found: dict[str, str] = {}
-    callers: dict[str, str] = {}
-    for path in sorted(changed):
-        if path.endswith(".py"):
-            add_removed(merge_base, head, path, callers)  # deleted code that's still used
-        source = read(head, path) if path.endswith(".py") else None
-        if not source:
-            continue
-        try:
-            tree = ast.parse(source)
-            imports = local_imports(path, source)
-        except SyntaxError:
-            continue
-        for paths, names in imports:
-            add_import(head, changed, paths, names, found)
-        add_callers(base, head, path, tree, callers)
 
-    blocks = [f"### {title}\n```python\n{code}\n```\n" for title, code in found.items()]
-    blocks += [f"### {title}\n```text\n{lines}\n```\n" for title, lines in callers.items()]
+def changed_ranges(base: str, head: str, path: str) -> list[tuple[int, int]]:
+    """Line ranges in the new version of `path` that the PR touched."""
+    diff = git("diff", "-U0", f"{base}...{head}", "--", path)
+    ranges = []
+    for match in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", diff, re.MULTILINE):
+        start, count = int(match[1]), int(match[2] or 1)
+        # A pure deletion (count 0) sits between lines; treat it as touching the next line.
+        ranges.append((start, start + max(count, 1) - 1))
+    return ranges
 
-    total = 0
-    for block in blocks:
-        if total + len(block) > MAX_CHARS:
-            print("(more context omitted: size limit)")
-            break
-        print(block)
-        total += len(block)
+
+def first_existing(commit: str, paths: list[str]) -> str | None:
+    return next((p for p in paths if read(commit, p) is not None), None)
+
+
+@cache
+def read(commit: str, path: str) -> str | None:
+    try:
+        return git("show", f"{commit}:{path}")
+    except subprocess.CalledProcessError:
+        return None  # not a file in this repo
+
+
+def git(*args: str) -> str:
+    if args[0] == "diff":
+        args = ("diff", "--no-ext-diff", "--no-textconv", *args[1:])
+    return subprocess.run(
+        ["git", "--no-pager", "-c", "core.fsmonitor=false", *args],
+        capture_output=True, text=True, check=True,
+    ).stdout
 
 
 if __name__ == "__main__":

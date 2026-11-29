@@ -1,4 +1,4 @@
-.PHONY: init chat serve tunnel init-ci clean test test-review install-ci review-local
+.PHONY: init chat serve tunnel init-ci clean test test-review install-ci review-local sandbox
 
 UV_ENV = env -u OLLAMA_BASE_URL -u OLLAMA_MODEL -u COBRA_URL -u COBRA_TOKEN \
 	-u COBRA_CHAT_URL -u COBRA_CHAT_TOKEN -u COBRA_REPO uv run --env-file .env
@@ -39,6 +39,9 @@ init-ci:
 	$(call ensure_tool,uv)
 	$(call ensure_tool,gh)
 	@$(UV_ENV) python scripts/setup_ci.py --repo "$$REPO"
+
+sandbox:
+	@uv run --no-env-file python -m scripts.create_sandbox --target "$$TARGET"
 
 install-ci:
 	@test -n "$$TARGET" && test -n "$$REPO" || { echo "Usage: make install-ci TARGET=/path/to/checkout REPO=OWNER/REPO" >&2; exit 1; }

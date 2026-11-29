@@ -81,6 +81,30 @@ evidence to `COBRA_URL` in Cobra's `.env`, or to the local Cobra API on port
 8080 if the URL is blank. Preview results stay in the terminal. The target's
 own test workflow remains the entry point for running its code.
 
+### Create a disposable review demo
+
+Run `make sandbox` to generate a local Git repository in a new temporary
+directory. Use `make sandbox TARGET=/path/to/new-directory` to choose its
+location. The `main` branch has a passing report test. The
+`demo/caller-regression` branch changes `load_items()` to return `None`.
+Its unchanged caller still iterates over the result, so the report test fails.
+
+From the Cobra checkout, preview the regression with the path printed by
+`make sandbox`:
+
+```bash
+make review-local TARGET=/path/printed/by/make-sandbox REPO=OWNER/REPO BASE=main HEAD=demo/caller-regression
+```
+
+Use the enrolled repository name for `REPO` if the host enforces
+`COBRA_REPO`. The preview reads the committed diff and AST context.
+For an unattended GitHub demo, connect the generated checkout to an empty
+disposable GitHub repo. Follow the installation steps above with that repo
+as the target, add the installed Cobra files to the sandbox's `main`
+branch, then open a PR from `demo/caller-regression`. The generated
+**Sandbox tests** workflow runs the report tests on a GitHub-hosted runner
+with read-only permissions. Cobra can independently review the same PR.
+
 ### Test a review through the host
 
 Run `make test-review` with the host's HTTPS base URL in `COBRA_URL` and its

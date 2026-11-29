@@ -37,7 +37,26 @@ jobs:
 
           gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" \
             > "$RUNNER_TEMP/pr.diff"
+      
+      - name: Check out base branch (trusted code only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
+      - name: Extract dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        shell: bash
+        run: |
+          gh auth setup-git
+          git fetch --no-tags origin "pull/$PR/head"
+          BASE_SHA=$(jq -r .baseRefOid "$RUNNER_TEMP/pr.json")
+          HEAD_SHA=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
+          python3 -I scripts/extract_dependencies.py "$BASE_SHA" "$HEAD_SHA" \
+            > "$RUNNER_TEMP/dependencies.md"
+    
       - name: Request Cobra review
         env:
           COBRA_URL: ${{ secrets.COBRA_URL }}
@@ -50,6 +69,7 @@ jobs:
           jq -n \
             --slurpfile pr "$RUNNER_TEMP/pr.json" \
             --rawfile diff "$RUNNER_TEMP/pr.diff" \
+            --rawfile dependencies "$RUNNER_TEMP/dependencies.md" \
             --arg repository "$GITHUB_REPOSITORY" \
             '{
               repository: $repository,
@@ -67,7 +87,8 @@ jobs:
               files: [$pr[0].files[].path],
               additions: $pr[0].additions,
               deletions: $pr[0].deletions,
-              diff: $diff
+              diff: $diff,
+              dependencies: $dependencies
             }' |
           curl --silent --fail --proto '=https' --max-time 110 \
             --header "Authorization: Bearer $COBRA_TOKEN" \

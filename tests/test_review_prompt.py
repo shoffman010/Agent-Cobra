@@ -7,6 +7,7 @@ import pytest
 from ollama import ChatResponse, Message
 
 from agent_cobra import api
+from scripts.prepare_github_review import build_github_review_payload
 
 TOKEN = "test-review-token"
 DIFF = (
@@ -92,7 +93,7 @@ def test_large_context_window_is_requested(llm, post_json):
     assert llm.chat.call_args.kwargs["options"] == {"num_ctx": 32768}
 
 
-@pytest.mark.parametrize("payload", [{}, {"diff": ""}, {"diff": "   "}, {"diff": "x" * 50_001}])
+@pytest.mark.parametrize("payload", [{}, {"diff": ""}, {"diff": "   "}, {"diff": "x" * (api.MAX_REVIEW_DIFF_CHARS + 1)}])
 def test_missing_or_oversized_diff_is_rejected(llm, post_json, payload):
     status, _ = post_json("/review", TOKEN, {**payload, "dependencies": DEPENDENCIES})
     assert status == 400
@@ -102,4 +103,86 @@ def test_missing_or_oversized_diff_is_rejected(llm, post_json, payload):
 def test_wrong_token_is_rejected(llm, post_json):
     status, _ = post_json("/review", "wrong-token", {"diff": DIFF, "dependencies": DEPENDENCIES})
     assert status == 401
+    llm.chat.assert_not_called()
+
+
+def test_diff_at_review_limit_is_sent(llm, post_json):
+    diff = "x" * api.MAX_REVIEW_DIFF_CHARS
+
+    status, body = post_json("/review", TOKEN, {"diff": diff})
+
+    assert status == 200, body
+    llm.chat.assert_called_once()
+    assert llm.chat.call_args.kwargs["messages"][-1]["content"].endswith(diff)
+
+
+def test_structured_review_keeps_ast_context_and_builds_inline_payload(llm, post_json):
+    path = "items.py"
+    diff = (
+        "diff --git a/items.py b/items.py\n"
+        "--- a/items.py\n"
+        "+++ b/items.py\n"
+        "@@ -2 +2 @@\n"
+        "-    return []\n"
+        "+    return None\n"
+    )
+    finding = {
+        "path": path,
+        "line": 2,
+        "side": "RIGHT",
+        "title": "Callers receive None",
+        "category": "bug",
+        "severity": "high",
+        "confidence": 0.9,
+        "message": "The unchanged caller iterates over the result.",
+        "suggestion": "Return an empty list.",
+    }
+    llm.chat.return_value = ChatResponse(
+        message=Message(
+            role="assistant",
+            content=json.dumps({
+                "review": "The return value regresses an unchanged caller.",
+                "inline_findings": [finding, {**finding, "line": 10}],
+            }),
+        )
+    )
+    dependencies = "report.py:4: for item in load_items():"
+
+    status, body = post_json("/review", TOKEN, {
+        "review_format": "github_review",
+        "repository": "example/project",
+        "pr_number": 1,
+        "pr_title": "Change load_items",
+        "files": [path],
+        "diff": diff,
+        "dependencies": dependencies,
+    })
+
+    assert status == 200, body
+    call = llm.chat.call_args.kwargs
+    assert call["format"] == api.REVIEW_SCHEMA
+    assert call["options"]["num_ctx"] == 32_768
+    assert json.loads(call["messages"][-1]["content"]) == {
+        "pr_title": "Change load_items",
+        "pr_description": "",
+        "dependencies": dependencies,
+        "diff": diff,
+    }
+    sha = "1" * 40
+    result, warnings = build_github_review_payload(
+        json.loads(body), {"headRefOid": sha, "files": [{"path": path}]}, diff,
+    )
+    assert result["commit_id"] == sha
+    assert result["event"] == "COMMENT"
+    assert len(result["comments"]) == len(warnings) == 1
+    assert result["comments"][0]["line"] == 2
+    assert result["comments"][0]["path"] == path
+
+
+def test_structured_review_rejects_missing_metadata(llm, post_json):
+    status, _ = post_json("/review", TOKEN, {
+        "review_format": "github_review", "diff": DIFF,
+    })
+
+    assert status == 400
     llm.chat.assert_not_called()

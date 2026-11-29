@@ -30,7 +30,9 @@ def test_review_sends_fixture_diff(monkeypatch, pr_payload, post_json):
     assert status == 200, body
     assert json.loads(body) == {"review": client.chat.return_value.message.content}
     client.chat.assert_called_once()
-    assert client.chat.call_args.kwargs["messages"][-1]["content"] == pr_payload["diff"]
+    assert client.chat.call_args.kwargs["messages"][-1]["content"] == (
+        f"## Dependency code\n(none)\n\n## Diff to review\n{pr_payload['diff']}"
+    )
     print(json.loads(body)["review"])
 
 
@@ -71,6 +73,7 @@ def test_review_uses_caller_evidence(pr_payload):
         Message(role="tool", tool_name="find_callers", content=caller),
     ]
     assert "tools" not in second.kwargs
+    assert first.kwargs["options"] == second.kwargs["options"] == {"num_ctx": 32_768}
 
 
 def test_review_returns_direct_answer_without_running_tool():

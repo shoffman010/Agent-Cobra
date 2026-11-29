@@ -1,14 +1,15 @@
 import json
 import os
+from time import monotonic
 from pathlib import Path
-from urllib.parse import urlsplit
 from unittest.mock import Mock
 
-import httpx
 import pytest
 from ollama import ChatResponse, Message
 
 from agent_cobra import api
+from agent_cobra.review.jobs import JobControl, JobStopped
+from scripts import request_review
 
 
 @pytest.fixture
@@ -76,6 +77,26 @@ def test_review_uses_caller_evidence(pr_payload):
     ]
     assert "tools" not in second.kwargs
     assert first.kwargs["options"] == second.kwargs["options"] == {"num_ctx": 32_768}
+
+
+
+def test_cancel_after_inference_prevents_requested_tool():
+    control = JobControl(monotonic() + 60)
+
+    def request_tool(**kwargs):
+        control.cancelled.set()
+        return ChatResponse(message=tool_request("find_callers", {"symbol": "load_items"}))
+
+    client = Mock()
+    client.chat.side_effect = request_tool
+    find_callers = Mock()
+    with pytest.raises(JobStopped):
+        api.run_review(
+            client, "test-model", [], find_callers=find_callers, control=control,
+        )
+
+    find_callers.assert_not_called()
+    client.chat.assert_called_once()
 
 
 def test_review_returns_direct_answer_without_running_tool():
@@ -149,23 +170,11 @@ def request_live_review(pr_payload, post_json):
 
     remote_url = os.getenv("COBRA_URL", "").strip()
     if remote_url:
-        url = urlsplit(remote_url)
-        assert (
-            url.scheme == "https"
-            and url.hostname
-            and url.username is None
-            and url.path in ("", "/")
-            and not url.query
-            and not url.fragment
-        ), "Set COBRA_URL to the HTTPS Cobra base URL, without /review"
-        response = httpx.post(
-            f"{remote_url.rstrip('/')}/review",
-            headers={"Authorization": f"Bearer {token}"},
-            json=pr_payload,
-            timeout=100.0,
-            follow_redirects=False,
-        )
-        return response.status_code, response.text
+        try:
+            result = request_review.request_review(remote_url, token, pr_payload)
+        except ValueError as error:
+            pytest.fail(str(error), pytrace=False)
+        return 200, json.dumps(result)
 
     assert os.getenv("OLLAMA_BASE_URL"), "Set OLLAMA_BASE_URL in .env for a local review"
     assert os.getenv("OLLAMA_MODEL"), "Set OLLAMA_MODEL in .env for a local review"
@@ -178,19 +187,15 @@ def test_live_review_uses_configured_server(monkeypatch, pr_payload):
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
     monkeypatch.delenv("OLLAMA_MODEL", raising=False)
     local_post = Mock()
-    remote_post = Mock(return_value=httpx.Response(200, json={"review": "Remote review"}))
-    monkeypatch.setattr(httpx, "post", remote_post)
+    remote_post = Mock(return_value={"review": "Remote review"})
+    monkeypatch.setattr(request_review, "request_review", remote_post)
 
     status, body = request_live_review(pr_payload, local_post)
 
     assert (status, json.loads(body)) == (200, {"review": "Remote review"})
     local_post.assert_not_called()
     remote_post.assert_called_once_with(
-        "https://cobra.example.com/review",
-        headers={"Authorization": "Bearer review-test-token"},
-        json=pr_payload,
-        timeout=100.0,
-        follow_redirects=False,
+        "https://cobra.example.com/", "review-test-token", pr_payload,
     )
 
 

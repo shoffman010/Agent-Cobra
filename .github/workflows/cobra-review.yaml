@@ -19,7 +19,7 @@ jobs:
     # Never check out or execute code from the PR head.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
 
     steps:
       - name: Fetch PR data
@@ -59,6 +59,9 @@ jobs:
           HEAD_SHA=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
           python3 -I scripts/extract_dependencies.py "$BASE_SHA" "$HEAD_SHA" \
             > "$RUNNER_TEMP/dependencies.md"
+          # The PR's text files, so the review agent's read-only tools can look things up.
+          python3 -I scripts/build_snapshot.py "$HEAD_SHA" \
+            > "$RUNNER_TEMP/snapshot.json"
 
       - name: Report review input sizes
         shell: bash
@@ -68,6 +71,9 @@ jobs:
             echo "## Review input"
             printf 'Diff: %s bytes\n\n' "$(wc -c < "$RUNNER_TEMP/pr.diff" | tr -d '[:space:]')"
             printf 'Dependency context: %s bytes\n\n' "$(wc -c < "$RUNNER_TEMP/dependencies.md" | tr -d '[:space:]')"
+            printf 'Agent snapshot: %s files, %s bytes\n\n' \
+              "$(jq '.files | length' "$RUNNER_TEMP/snapshot.json")" \
+              "$(wc -c < "$RUNNER_TEMP/snapshot.json" | tr -d '[:space:]')"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Request Cobra review
@@ -85,6 +91,7 @@ jobs:
             --slurpfile pr "$RUNNER_TEMP/pr.json" \
             --rawfile diff "$RUNNER_TEMP/pr.diff" \
             --rawfile dependencies "$RUNNER_TEMP/dependencies.md" \
+            --slurpfile snapshot "$RUNNER_TEMP/snapshot.json" \
             --arg repository "$GITHUB_REPOSITORY" \
             '{
               review_format: "github_review",
@@ -104,14 +111,16 @@ jobs:
               additions: $pr[0].additions,
               deletions: $pr[0].deletions,
               diff: $diff,
-              dependencies: $dependencies
+              dependencies: $dependencies,
+              snapshot: $snapshot[0]
             }' |
-          curl --silent --show-error --fail --proto '=https' --max-time 110 \
-            --header "Authorization: Bearer $COBRA_TOKEN" \
-            --header 'Content-Type: application/json' \
-            --data-binary @- \
-            --output "$RUNNER_TEMP/cobra-response.json" \
-            "${COBRA_URL%/}/review"
+          python3 -I scripts/request_review.py > "$RUNNER_TEMP/cobra-response.json"
+
+          # Keep the agent's tool log for the summary; the review publisher expects only
+          # "review" and "inline_findings".
+          jq '.agent_trace // []' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/agent-trace.json"
+          jq 'del(.agent_trace)' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/cobra-review.json"
+          mv "$RUNNER_TEMP/cobra-review.json" "$RUNNER_TEMP/cobra-response.json"
 
           # Check the backend response before passing it to the preparation script.
           jq -e '
@@ -135,6 +144,17 @@ jobs:
         run: |
           set -euo pipefail
           {
+            echo "## Agent tool calls"
+            if [ "$(jq 'length' "$RUNNER_TEMP/agent-trace.json")" -eq 0 ]; then
+              echo "The agent answered without calling a tool."
+            else
+              echo "| Round | Tool | Arguments | OK | Result size |"
+              echo "| --- | --- | --- | --- | --- |"
+              # Arguments come from the model; escape pipes and backticks for the table.
+              jq -r '.[] | "| \(.round) | `\(.tool)` | \(.arguments | gsub("[|`]"; " ")) | \(if .ok then "✅" else "❌" end) | \(.result_chars) chars |"' \
+                "$RUNNER_TEMP/agent-trace.json"
+            fi
+            echo
             echo "## Cobra review"
             jq -r '.body' "$RUNNER_TEMP/github-review.json"
           } >> "$GITHUB_STEP_SUMMARY"

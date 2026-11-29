@@ -9,8 +9,8 @@ from ollama import Client, ResponseError
 MAX_REMOTE_MESSAGES = 19
 
 
-def ollama_client() -> Client:
-    return Client(host=os.environ["OLLAMA_BASE_URL"], timeout=90.0)
+def ollama_client(*, timeout: float = 90.0) -> Client:
+    return Client(host=os.environ["OLLAMA_BASE_URL"], timeout=timeout)
 
 
 def remote_reply(url: str, token: str, messages: list[dict[str, str]]) -> str:

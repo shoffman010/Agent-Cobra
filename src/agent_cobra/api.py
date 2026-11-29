@@ -11,8 +11,9 @@ from httpx import HTTPError
 from ollama import Client, Message, ResponseError
 
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
+from .review.diff_parser import LineReferenceMap, annotate_diff
 from .review.jobs import ReviewFailure, ReviewJobs
-from .review.schema import BASE_FINDING_PROPERTIES, SIDES
+from .review.schema import BASE_FINDING_PROPERTIES
 from .review.validation import parse_review
 
 
@@ -24,6 +25,7 @@ PROMPT_PATH = (
 
 REVIEW_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8")
 MAX_REVIEW_DIFF_CHARS = 64_000
+MAX_DEPENDENCIES_CHARS = 40_000
 REVIEW_JOBS_PATH = "/review/jobs"
 JOB_PATH = re.compile(r"/review/jobs/([a-f0-9]{32})")
 JOB_MODEL_TIMEOUT = 240.0
@@ -52,12 +54,13 @@ class HTTPServer(ThreadingHTTPServer):
 
 
 def finding_schema() -> dict:
-    """Build the JSON Schema for an inline or general finding."""
+    """Build the JSON Schema for an inline finding."""
     properties = dict(BASE_FINDING_PROPERTIES)
-
     properties["path"] = {"type": "string", "maxLength": 1000}
-    properties["line"] = {"type": "integer", "minimum": 1}
-    properties["side"] = {"type": "string", "enum": SIDES}
+    properties["line_ref"] = {
+        "type": "string",
+        "pattern": r"^[LR][1-9][0-9]*$",
+    }
 
     return {
         "type": "object",
@@ -88,7 +91,6 @@ REVIEW_SCHEMA = {
 }
 
 
-
 def chat_messages(payload: object) -> list[dict[str, str]] | None:
     messages = payload.get("messages") if isinstance(payload, dict) else None
     if (
@@ -97,15 +99,19 @@ def chat_messages(payload: object) -> list[dict[str, str]] | None:
         or len(messages) % 2 == 0
     ):
         return None
+
     validated = []
     for index, message in enumerate(messages):
         role = "user" if index % 2 == 0 else "assistant"
         if not isinstance(message, dict) or message.get("role") != role:
             return None
+
         content = message.get("content")
         if not isinstance(content, str) or not content.strip() or len(content) > 8_000:
             return None
+
         validated.append({"role": role, "content": content})
+
     return validated
 
 
@@ -144,9 +150,13 @@ def run_review(
     options = {"num_ctx": 32_768}
     if output_schema is not None:
         options.update(temperature=0, num_predict=4096)
+
     if find_callers is None:
         return client.chat(
-            model=model, messages=messages, options=options, format=output_schema
+            model=model,
+            messages=messages,
+            options=options,
+            format=output_schema,
         ).message
 
     answer = client.chat(
@@ -156,6 +166,7 @@ def run_review(
         options=options,
         format=output_schema,
     ).message
+
     if not answer.tool_calls:
         return answer
     if len(answer.tool_calls) > 3:
@@ -166,6 +177,7 @@ def run_review(
         name = call.function.name
         arguments = call.function.arguments
         symbol = arguments.get("symbol")
+
         if (
             name != "find_callers"
             or arguments.keys() != {"symbol"}
@@ -178,13 +190,19 @@ def run_review(
             result = find_callers(symbol) or f"No caller context available for {symbol}."
             if len(result) > 4_000:
                 result = result[:4_000] + "\n[Caller context truncated]"
+
         history.append(Message(role="tool", tool_name=name, content=result))
 
     final = client.chat(
-        model=model, messages=history, options=options, format=output_schema
+        model=model,
+        messages=history,
+        options=options,
+        format=output_schema,
     ).message
+
     if final.tool_calls:
         raise ValueError("Review requested a tool after the tool round ended")
+
     return final
 
 
@@ -193,14 +211,18 @@ def run_chat(
     model: str,
     messages: list[dict[str, str]],
 ) -> Message:
-    return client.chat(model=model, messages=messages, options={"num_predict": 512}).message
+    return client.chat(
+        model=model,
+        messages=messages,
+        options={"num_predict": 512},
+    ).message
 
 
 def structured_review_prompt(
     payload: dict,
     diff: str,
     dependencies: str,
-) -> tuple[list[dict[str, str]], set[str]]:
+) -> tuple[list[dict[str, str]], set[str], LineReferenceMap]:
     title = payload.get("pr_title", "")
     description = payload.get("pr_body")
     repository = payload.get("repository")
@@ -209,34 +231,53 @@ def structured_review_prompt(
 
     if not isinstance(title, str) or len(title) > 500:
         raise ValueError("Invalid PR title")
+
     if description is None:
         description = ""
     if not isinstance(description, str) or len(description) > 10_000:
         raise ValueError("Invalid PR description")
+
     if not isinstance(repository, str) or not repository or len(repository) > 250:
         raise ValueError("Invalid repository name")
+
     if type(pr_number) is not int or pr_number < 1:
         raise ValueError("Invalid PR number")
+
     if (
         not isinstance(files, list)
         or len(files) > 500
-        or any(not isinstance(path, str) or not path or len(path) > 1000 for path in files)
+        or any(
+            not isinstance(path, str) or not path or len(path) > 1000
+            for path in files
+        )
     ):
         raise ValueError("Invalid changed files list")
+
+    # Add deterministic references to diff lines. The LLM copies these labels
+    # instead of calculating absolute line numbers itself.
+    annotated_diff, line_references = annotate_diff(diff)
 
     context = {
         "pr_title": title,
         "pr_description": description,
         "dependencies": dependencies,
-        "diff": diff,
+        "diff": annotated_diff,
     }
-    return [
+
+    messages = [
         {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
-        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
-    ], set(files)
+        {
+            "role": "user",
+            "content": json.dumps(context, ensure_ascii=False),
+        },
+    ]
+
+    return messages, set(files), line_references
 
 
-def model_response(client, model, messages, *, field, output_schema, changed_files) -> dict:
+def model_response(
+    client, model, messages, *, field, output_schema, changed_files, line_references,
+) -> dict:
     try:
         if field == "review":
             answer = run_review(client, model, messages, output_schema=output_schema)
@@ -251,7 +292,7 @@ def model_response(client, model, messages, *, field, output_schema, changed_fil
     if output_schema is None:
         return {field: reply}
 
-    response = parse_review(reply, changed_files)
+    response = parse_review(reply, changed_files, line_references)
     if response is None:
         raise ReviewFailure("Ollama returned invalid review JSON")
     return response
@@ -259,10 +300,12 @@ def model_response(client, model, messages, *, field, output_schema, changed_fil
 
 def main() -> None:
     client = ollama_client()
+
     model = os.environ["OLLAMA_MODEL"]
     token = os.environ["COBRA_TOKEN"]
     if not token:
         raise ValueError("Set COBRA_TOKEN in .env")
+
     allowed_repo = os.getenv("COBRA_REPO", "").strip().casefold()
     chat_token = os.getenv("COBRA_CHAT_TOKEN", "")
     if chat_token and compare_digest(chat_token.encode(), token.encode()):
@@ -319,6 +362,7 @@ def main() -> None:
             except ValueError:
                 self.send_error(400, "Invalid Content-Length")
                 return
+
             if not 0 < length <= 320_000:
                 self.send_error(413, "Expected a body of up to 320000 bytes")
                 return
@@ -335,36 +379,55 @@ def main() -> None:
 
             output_schema = None
             changed_files: set[str] = set()
+            line_references: LineReferenceMap = {}
+
             if self.path == "/chat":
                 messages = chat_messages(payload)
                 if messages is None:
-                    self.send_error(400, "Expected alternating chat messages ending with a user turn")
+                    self.send_error(
+                        400,
+                        "Expected alternating chat messages ending with a user turn",
+                    )
                     return
                 field = "reply"
             else:
                 if not isinstance(payload, dict):
                     self.send_error(400, "Expected a JSON object")
                     return
+
                 repository = payload.get("repository")
                 if allowed_repo and (
-                    not isinstance(repository, str) or repository.casefold() != allowed_repo
+                    not isinstance(repository, str)
+                    or repository.casefold() != allowed_repo
                 ):
                     self.send_error(403, "Repository is not allowed for review")
                     return
+
                 diff = payload.get("diff")
                 if not isinstance(diff, str) or not diff.strip():
                     self.send_error(400, "Expected a nonempty diff")
                     return
                 if len(diff) > MAX_REVIEW_DIFF_CHARS:
-                    self.send_error(400, f"Diff exceeds the {MAX_REVIEW_DIFF_CHARS}-character limit")
+                    self.send_error(
+                        400,
+                        f"Diff exceeds the {MAX_REVIEW_DIFF_CHARS}-character limit",
+                    )
                     return
+
                 dependencies = payload.get("dependencies")
-                dependencies = dependencies[:40_000] if isinstance(dependencies, str) else ""
+                dependencies = (
+                    dependencies[:MAX_DEPENDENCIES_CHARS]
+                    if isinstance(dependencies, str)
+                    else ""
+                )
+
                 review_format = payload.get("review_format", "text")
                 if review_format == "github_review":
                     try:
-                        messages, changed_files = structured_review_prompt(
-                            payload, diff, dependencies
+                        messages, changed_files, line_references = structured_review_prompt(
+                            payload,
+                            diff,
+                            dependencies,
                         )
                     except ValueError as error:
                         self.send_error(400, str(error))
@@ -393,12 +456,14 @@ def main() -> None:
                 else:
                     self.send_error(400, "Invalid review format")
                     return
+
                 field = "review"
 
             def complete(model_client) -> dict:
                 return model_response(
                     model_client, model, messages, field=field,
                     output_schema=output_schema, changed_files=changed_files,
+                    line_references=line_references,
                 )
 
             if self.path == REVIEW_JOBS_PATH:

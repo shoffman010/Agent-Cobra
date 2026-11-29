@@ -186,3 +186,25 @@ def test_structured_review_rejects_missing_metadata(llm, post_json):
 
     assert status == 400
     llm.chat.assert_not_called()
+
+
+@pytest.mark.parametrize("payload_repo", [None, "someone/other"])
+def test_review_rejects_unauthorized_repository(monkeypatch, llm, post_json, payload_repo):
+    monkeypatch.setenv("COBRA_REPO", "example/project")
+    payload = {"diff": DIFF}
+    if payload_repo is not None:
+        payload["repository"] = payload_repo
+
+    status, _ = post_json("/review", TOKEN, payload)
+
+    assert status == 403
+    llm.chat.assert_not_called()
+
+
+def test_review_accepts_configured_repository(monkeypatch, llm, post_json):
+    monkeypatch.setenv("COBRA_REPO", "example/Project")
+
+    status, body = post_json("/review", TOKEN, {"repository": "Example/project", "diff": DIFF})
+
+    assert status == 200, body
+    llm.chat.assert_called_once()

@@ -207,6 +207,9 @@ def test_live_review_uses_local_ollama_without_url(monkeypatch, pr_payload):
 
 @pytest.mark.skipif(os.getenv("COBRA_LIVE_REVIEW") != "1", reason="run with make test-review")
 def test_live_review(pr_payload, post_json):
+    repository = os.getenv("COBRA_REPO", "").strip()
+    if repository:
+        pr_payload = {**pr_payload, "repository": repository}
     status, body = request_live_review(pr_payload, post_json)
 
     assert status == 200, f"Cobra /review returned HTTP {status}: {body}"

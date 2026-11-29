@@ -42,12 +42,53 @@ long-running services. On Windows, run the commands in PowerShell.
 - A restarted Quick Tunnel gets a new URL. Update `COBRA_URL` and rerun
   the secrets step.
 
+### Review a different repository
+
+Keep Cobra in its own checkout. On the host, set `COBRA_REPO=OWNER/REPO` in
+Cobra's `.env` and restart `make serve`. When set, the server requires the
+review token and rejects requests naming a different repository. Use a
+dedicated review token for the enrolled repository.
+
+From the Cobra checkout, install the workflow and its trusted AST and
+publisher scripts into a clone of the target:
+
+```bash
+make install-ci TARGET=/path/to/target-checkout REPO=OWNER/REPO
+make init-ci REPO=OWNER/REPO
+```
+
+The installer checks the checkout's GitHub origin and stops if a destination
+file already exists with different contents.
+Review and commit the installed files, then put them on the target's default branch
+through a PR. The target repository can manage its test workflow separately.
+
+### Preview a review from a local checkout
+
+With Cobra running, review a recent commit in a target checkout from the
+Cobra repository:
+
+```bash
+make review-local TARGET=/path/to/target-checkout REPO=OWNER/REPO
+# To review a branch against main instead:
+make review-local TARGET=/path/to/target-checkout REPO=OWNER/REPO BASE=main HEAD=feature/my-change
+```
+
+The default compares `HEAD~1` to `HEAD`. Use a Git checkout with both commits
+available locally. A copied test folder works after you initialize Git and
+commit a baseline and a change. The preview reads the committed diff and
+extracts repository dependencies and unchanged callers. It sends that
+evidence to `COBRA_URL` in Cobra's `.env`, or to the local Cobra API on port
+8080 if the URL is blank. Preview results stay in the terminal. The target's
+own test workflow remains the entry point for running its code.
+
 ### Test a review through the host
 
 Run `make test-review` with the host's HTTPS base URL in `COBRA_URL` and its
 review token in `COBRA_TOKEN` in your local `.env`. The test sends a fixture to
 the host's `/review` endpoint and prints the response. This mode only needs
-Ollama running on the host. Leave `COBRA_URL` blank to test against local Ollama.
+Ollama running on the host. If the host has a repo binding, set the same
+`COBRA_REPO` in the test client's `.env`. Leave `COBRA_URL` blank to test
+against local Ollama.
 
 ### Team chat through the host
 

@@ -1,8 +1,10 @@
-.PHONY: init chat serve tunnel init-ci clean test test-review
+.PHONY: init chat serve tunnel init-ci clean test test-review install-ci review-local
 
 UV_ENV = env -u OLLAMA_BASE_URL -u OLLAMA_MODEL -u COBRA_URL -u COBRA_TOKEN \
-	-u COBRA_CHAT_URL -u COBRA_CHAT_TOKEN uv run --env-file .env
-export REPO
+	-u COBRA_CHAT_URL -u COBRA_CHAT_TOKEN -u COBRA_REPO uv run --env-file .env
+BASE ?= HEAD~1
+HEAD ?= HEAD
+export REPO TARGET BASE HEAD
 
 define ensure_tool
 	@if ! command -v "$(1)" >/dev/null 2>&1; then \
@@ -37,6 +39,14 @@ init-ci:
 	$(call ensure_tool,uv)
 	$(call ensure_tool,gh)
 	@$(UV_ENV) python scripts/setup_ci.py --repo "$$REPO"
+
+install-ci:
+	@test -n "$$TARGET" && test -n "$$REPO" || { echo "Usage: make install-ci TARGET=/path/to/checkout REPO=OWNER/REPO" >&2; exit 1; }
+	@uv run --no-env-file python scripts/target_repo.py install --target "$$TARGET" --repo "$$REPO"
+
+review-local:
+	@test -n "$$TARGET" && test -n "$$REPO" || { echo "Usage: make review-local TARGET=/path/to/checkout REPO=OWNER/REPO [BASE=main HEAD=HEAD]" >&2; exit 1; }
+	@$(UV_ENV) python scripts/target_repo.py review --target "$$TARGET" --repo "$$REPO" --base "$$BASE" --head "$$HEAD"
 
 test:
 	@uv run --no-env-file python -m pytest -q -s

@@ -64,11 +64,14 @@ jobs:
             > "$RUNNER_TEMP/snapshot.json"
 
       - name: Report review input sizes
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         shell: bash
         run: |
           set -euo pipefail
           {
             echo "## Review input"
+            printf 'Workflow: `%s`\n\n' "${WORKFLOW_REF#*@}"
             printf 'Diff: %s bytes\n\n' "$(wc -c < "$RUNNER_TEMP/pr.diff" | tr -d '[:space:]')"
             printf 'Dependency context: %s bytes\n\n' "$(wc -c < "$RUNNER_TEMP/dependencies.md" | tr -d '[:space:]')"
             printf 'Agent snapshot: %s files, %s bytes\n\n' \
@@ -122,10 +125,25 @@ jobs:
             "${COBRA_URL%/}/review"
 
           # Keep the agent's tool log for the summary; the review publisher expects only
-          # "review" and "inline_findings".
-          jq '.agent_trace // []' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/agent-trace.json"
+          # "review" and "inline_findings". "null" means the host sent no log at all,
+          # i.e. it is running Cobra code without the agent.
+          jq 'if has("agent_trace") then .agent_trace else null end' \
+            "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/agent-trace.json"
           jq 'del(.agent_trace)' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/cobra-review.json"
           mv "$RUNNER_TEMP/cobra-review.json" "$RUNNER_TEMP/cobra-response.json"
+
+          # Show the tool log in this step's log too. Tool arguments come from the model,
+          # so stop GitHub from treating "::" lines in them as workflow commands.
+          if [ "$(jq -r 'type' "$RUNNER_TEMP/agent-trace.json")" = "null" ]; then
+            echo "::warning::Cobra returned no agent log. The host is running code without the review agent."
+          else
+            stop_token="$(openssl rand -hex 16)"
+            echo "::stop-commands::$stop_token"
+            echo "Agent tool calls: $(jq 'length' "$RUNNER_TEMP/agent-trace.json")"
+            jq -r '.[] | "  round \(.round): \(.tool) \(.arguments) -> \(if .ok then "ok" else "rejected" end), \(.result_chars) chars"' \
+              "$RUNNER_TEMP/agent-trace.json"
+            echo "::$stop_token::"
+          fi
 
           # Check the backend response before passing it to the preparation script.
           jq -e '
@@ -150,7 +168,10 @@ jobs:
           set -euo pipefail
           {
             echo "## Agent tool calls"
-            if [ "$(jq 'length' "$RUNNER_TEMP/agent-trace.json")" -eq 0 ]; then
+            if [ "$(jq -r 'type' "$RUNNER_TEMP/agent-trace.json")" = "null" ]; then
+              echo "⚠️ No agent log: the Cobra host is running code without the review agent."
+              echo "Ask the host to run the agent branch and restart \`make serve\`."
+            elif [ "$(jq 'length' "$RUNNER_TEMP/agent-trace.json")" -eq 0 ]; then
               echo "The agent answered without calling a tool."
             else
               echo "| Round | Tool | Arguments | OK | Result size |"

@@ -3,6 +3,7 @@ The model is a Mock that returns scripted answers, so no Ollama is needed."""
 import json
 import subprocess
 import sys
+from itertools import chain, repeat
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -148,7 +149,7 @@ def test_tool_call_budget_is_enforced():
 
 
 def test_time_budget_stops_the_loop():
-    times = iter([0.0, 0.0, 100.0])  # start, round 1 check, round 2 check
+    times = chain([0.0, 0.0], repeat(100.0))  # start, round 1 check, then time is up
     client = model(asks(call("list_files", {})), says("final"))
 
     _, trace = run_agent_review(
@@ -285,3 +286,76 @@ def test_build_snapshot_reads_text_files_from_a_commit(tmp_path):
     assert json.loads(result.stdout) == {
         "files": {"README.md": "# Demo\n", "src/app.py": "print('hi')\n"}
     }
+
+
+# --- live progress log --------------------------------------------------------------
+
+
+def test_steps_are_reported_one_after_another():
+    steps = []
+    client = model(
+        asks(call("find_callers", {"symbol": "load_items"})),
+        asks(call("read_file", {"path": "../x"})),
+        says("done"),
+    )
+
+    run_agent_review(client, "m", MESSAGES, tools(), on_step=steps.append, clock=lambda: 0.0)
+
+    assert steps == [
+        "agent started with 2 files in the snapshot",
+        "round 1: asking the model",
+        "round 1: model requested 1 tool call(s)",
+        'round 1: find_callers {"symbol": "load_items"} -> ok, 42 chars',
+        "round 2: asking the model",
+        "round 2: model requested 1 tool call(s)",
+        'round 2: read_file {"path": "../x"} -> rejected, 82 chars',
+        "round 3: asking the model",
+        "round 3: model answered after 2 tool calls, 0.0 s",
+    ]
+
+
+def test_steps_report_why_the_loop_stopped():
+    steps = []
+    client = model(asks(call("list_files", {})), says("final"))
+
+    run_agent_review(
+        client, "m", MESSAGES, tools(), limits=AgentLimits(max_tool_calls=1),
+        on_step=steps.append, clock=lambda: 0.0,
+    )
+
+    assert steps[-3:] == [
+        "tool call budget used up",
+        "asking the model for the final answer (no more tools)",
+        "model answered after 1 tool calls, 0.0 s",
+    ]
+
+
+def test_steps_never_contain_file_contents():
+    steps = []
+    client = model(asks(call("read_file", {"path": "src/report.py"})), says("done"))
+    run_agent_review(client, "m", MESSAGES, tools(), on_step=steps.append)
+    assert not any("print(item)" in step for step in steps)
+
+
+def test_api_prints_agent_steps_in_the_host_terminal(llm, post_json, capsys):
+    llm.chat.side_effect = [
+        asks(call("find_callers", {"symbol": "load_items"})),
+        says(json.dumps({"review": "Fine.", "inline_findings": []})),
+    ]
+
+    status, _ = post_json("/review", TOKEN, github_review_payload(snapshot={"files": FILES}))
+
+    assert status == 200
+    printed = capsys.readouterr().out
+    assert "[PR #1] agent started with 2 files in the snapshot" in printed
+    assert '[PR #1] round 1: find_callers {"symbol": "load_items"} -> ok' in printed
+    assert "[PR #1] round 2: model answered after 1 tool calls" in printed
+
+
+def test_api_says_when_a_review_runs_without_the_agent(llm, post_json, capsys):
+    llm.chat.return_value = says(json.dumps({"review": "Fine.", "inline_findings": []}))
+
+    status, _ = post_json("/review", TOKEN, github_review_payload())
+
+    assert status == 200
+    assert "[review] no snapshot in request: single model call, no agent" in capsys.readouterr().out

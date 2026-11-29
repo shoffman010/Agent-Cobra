@@ -328,10 +328,19 @@ def main() -> None:
             trace: list[dict] | None = None
             try:
                 if self.path == "/review" and tools is not None:
+                    pr_number = payload.get("pr_number")
+                    label = f"PR #{pr_number}" if type(pr_number) is int else "review"
+
+                    def log_step(text: str) -> None:
+                        # Live progress in the `make serve` terminal: tool names and sizes only.
+                        print(f"[{label}] {text}", flush=True)
+
                     answer, trace = run_agent_review(
-                        client, model, messages, tools, output_schema=output_schema
+                        client, model, messages, tools,
+                        output_schema=output_schema, on_step=log_step,
                     )
                 elif self.path == "/review":
+                    print("[review] no snapshot in request: single model call, no agent", flush=True)
                     answer = run_review(
                         client, model, messages, output_schema=output_schema
                     )
@@ -340,7 +349,9 @@ def main() -> None:
                 else:
                     self.send_error(404)
                     return
-            except (ConnectionError, HTTPError, ResponseError, ValueError):
+            except (ConnectionError, HTTPError, ResponseError, ValueError) as error:
+                if self.path == "/review":
+                    print(f"[review] failed: {type(error).__name__}", flush=True)
                 self.send_error(502, "Ollama request failed")
                 return
             reply = (answer.content or "").strip()

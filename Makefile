@@ -1,4 +1,4 @@
-.PHONY: init chat serve tunnel init-ci clean test test-review install-ci review-local
+.PHONY: init chat serve tunnel init-ci clean test test-review install-ci review-local agent-demo
 
 UV_ENV = env -u OLLAMA_BASE_URL -u OLLAMA_MODEL -u COBRA_URL -u COBRA_TOKEN \
 	-u COBRA_CHAT_URL -u COBRA_CHAT_TOKEN -u COBRA_REPO uv run --env-file .env
@@ -47,6 +47,9 @@ install-ci:
 review-local:
 	@test -n "$$TARGET" && test -n "$$REPO" || { echo "Usage: make review-local TARGET=/path/to/checkout REPO=OWNER/REPO [BASE=main HEAD=HEAD]" >&2; exit 1; }
 	@$(UV_ENV) python scripts/target_repo.py review --target "$$TARGET" --repo "$$REPO" --base "$$BASE" --head "$$HEAD"
+
+agent-demo:
+	@$(UV_ENV) python scripts/agent_demo.py --base "$$BASE" --head "$$HEAD"
 
 test:
 	@uv run --no-env-file python -m pytest -q -s

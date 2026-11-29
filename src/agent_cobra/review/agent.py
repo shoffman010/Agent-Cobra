@@ -64,21 +64,40 @@ def run_agent_review(
     output_schema: dict | None = None,
     limits: AgentLimits = AgentLimits(),
     clock: Callable[[], float] = time.monotonic,
+    on_step: Callable[[str], None] | None = None,
 ) -> tuple[Message, list[dict]]:
-    """Run the agent loop. Returns the final answer and a trace of every tool call."""
+    """Run the agent loop. Returns the final answer and a trace of every tool call.
+
+    `on_step`, if given, receives a one-line description of each step as it happens
+    (tool names, arguments and result sizes only; never file contents).
+    """
     options = {"num_ctx": 32_768}
     if output_schema is not None:
         options.update(temperature=0, num_predict=4096)
 
+    def report(text: str) -> None:
+        if on_step is not None:
+            on_step(text)
+
     history: list[Message | dict[str, str]] = with_agent_instructions(messages)
     trace: list[dict] = []
     calls_used = 0
-    deadline = clock() + limits.time_budget
+    started = clock()
+    deadline = started + limits.time_budget
+    report(f"agent started with {len(tools.files)} files in the snapshot")
+
+    def finished(reason: str) -> None:
+        report(f"{reason} after {len(trace)} tool calls, {clock() - started:.1f} s")
 
     for round_number in range(1, limits.max_rounds + 1):
-        if clock() >= deadline or calls_used >= limits.max_tool_calls:
+        if clock() >= deadline:
+            report("time budget used up")
+            break
+        if calls_used >= limits.max_tool_calls:
+            report("tool call budget used up")
             break
 
+        report(f"round {round_number}: asking the model")
         answer = client.chat(
             model=model,
             messages=history,
@@ -87,8 +106,10 @@ def run_agent_review(
             format=output_schema,
         ).message
         if not answer.tool_calls:
+            finished(f"round {round_number}: model answered")
             return answer, trace  # the model decided it has enough evidence
 
+        report(f"round {round_number}: model requested {len(answer.tool_calls)} tool call(s)")
         history.append(answer)
         for call in answer.tool_calls:
             name, arguments = call.function.name, call.function.arguments
@@ -101,17 +122,22 @@ def run_agent_review(
                 except ToolError as error:
                     result, ok = f"Tool request rejected: {error}", False
             history.append(Message(role="tool", tool_name=name, content=result))
+            described = _describe(arguments if isinstance(arguments, Mapping) else str(arguments))
             trace.append({
                 "round": round_number,
                 "tool": name,
-                "arguments": _describe(arguments if isinstance(arguments, Mapping) else str(arguments)),
+                "arguments": described,
                 "ok": ok,
                 "result_chars": len(result),
             })
+            status = "ok" if ok else "rejected"
+            report(f"round {round_number}: {name} {described} -> {status}, {len(result)} chars")
 
     # A limit was reached: one last call without tools, so the model must answer.
+    report("asking the model for the final answer (no more tools)")
     history.append({"role": "user", "content": FINAL_ANSWER_PROMPT})
     final = client.chat(model=model, messages=history, options=options, format=output_schema).message
     if final.tool_calls:
         raise ValueError("Review requested a tool after tool use ended")
+    finished("model answered")
     return final, trace

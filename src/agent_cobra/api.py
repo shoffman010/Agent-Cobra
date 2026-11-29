@@ -13,7 +13,7 @@ def chat_messages(payload: object) -> list[dict[str, str]] | None:
     messages = payload.get("messages") if isinstance(payload, dict) else None
     if (
         not isinstance(messages, list)
-        or not 1 <= len(messages) <= MAX_REMOTE_MESSAGES
+        or not 1 <= len(messages) <= MAX_REMOTE_MESSAGES - 100
         or len(messages) % 2 == 0
     ):
         return None

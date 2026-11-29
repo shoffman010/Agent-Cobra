@@ -7,7 +7,10 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import httpx
+if __package__:
+    from .request_review import request_review as wait_for_review
+else:
+    from request_review import request_review as wait_for_review
 
 
 COBRA_ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +18,7 @@ CI_FILES = (
     ".github/workflows/cobra-review.yaml",
     "scripts/extract_dependencies.py",
     "scripts/prepare_github_review.py",
+    "scripts/request_review.py",
 )
 REPO_NAME = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 
@@ -128,25 +132,8 @@ def request_review(payload: dict[str, str]) -> str:
     token = os.getenv("COBRA_TOKEN", "").strip()
     if not token:
         raise ValueError("Set COBRA_TOKEN in Cobra's .env.")
-    base_url = os.getenv("COBRA_URL", "").strip()
-    if base_url:
-        url = urlsplit(base_url)
-        if (
-            url.scheme != "https" or not url.hostname or url.username is not None
-            or url.path not in ("", "/") or url.query or url.fragment
-        ):
-            raise ValueError("Set COBRA_URL to the HTTPS Cobra base URL, without /review.")
-    else:
-        base_url = "http://127.0.0.1:8080"
-    response = httpx.post(
-        f"{base_url.rstrip('/')}/review",
-        headers={"Authorization": f"Bearer {token}"},
-        json=payload,
-        timeout=100.0,
-        follow_redirects=False,
-    )
-    response.raise_for_status()
-    result = response.json()
+    base_url = os.getenv("COBRA_URL", "").strip() or "http://127.0.0.1:8080"
+    result = wait_for_review(base_url, token, payload)
     review = result.get("review") if isinstance(result, dict) else None
     if not isinstance(review, str) or not review.strip():
         raise ValueError("Cobra returned no review.")
@@ -173,12 +160,6 @@ def main() -> None:
         else:
             payload = preview_payload(target, args.repo, args.base, args.head)
             print(request_review(payload))
-    except httpx.HTTPStatusError as error:
-        raise SystemExit(
-            f"Cobra /review returned HTTP {error.response.status_code}. Check the token, repo, and server logs."
-        ) from None
-    except httpx.RequestError:
-        raise SystemExit("Could not reach Cobra's /review endpoint.") from None
     except subprocess.CalledProcessError:
         raise SystemExit("Could not read the selected Git checkout or commits.") from None
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:

@@ -1,14 +1,17 @@
 import json
 import os
+import re
 from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from secrets import compare_digest
+from threading import BoundedSemaphore, Lock
 
 from httpx import HTTPError
 from ollama import Client, Message, ResponseError
 
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
+from .review.jobs import ReviewFailure, ReviewJobs
 from .review.schema import BASE_FINDING_PROPERTIES, SIDES
 from .review.validation import parse_review
 
@@ -21,6 +24,31 @@ PROMPT_PATH = (
 
 REVIEW_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8")
 MAX_REVIEW_DIFF_CHARS = 64_000
+REVIEW_JOBS_PATH = "/review/jobs"
+JOB_PATH = re.compile(r"/review/jobs/([a-f0-9]{32})")
+JOB_MODEL_TIMEOUT = 240.0
+
+
+class HTTPServer(ThreadingHTTPServer):
+    """Keep status requests responsive while bounding live connections."""
+
+    _connections = BoundedSemaphore(16)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
 
 
 def finding_schema() -> dict:
@@ -208,6 +236,27 @@ def structured_review_prompt(
     ], set(files)
 
 
+def model_response(client, model, messages, *, field, output_schema, changed_files) -> dict:
+    try:
+        if field == "review":
+            answer = run_review(client, model, messages, output_schema=output_schema)
+        else:
+            answer = run_chat(client, model, messages)
+    except (ConnectionError, HTTPError, ResponseError, ValueError):
+        raise ReviewFailure("Ollama request failed") from None
+
+    reply = (answer.content or "").strip()
+    if not reply:
+        raise ReviewFailure("Ollama returned an empty response")
+    if output_schema is None:
+        return {field: reply}
+
+    response = parse_review(reply, changed_files)
+    if response is None:
+        raise ReviewFailure("Ollama returned invalid review JSON")
+    return response
+
+
 def main() -> None:
     client = ollama_client()
     model = os.environ["OLLAMA_MODEL"]
@@ -218,7 +267,10 @@ def main() -> None:
     chat_token = os.getenv("COBRA_CHAT_TOKEN", "")
     if chat_token and compare_digest(chat_token.encode(), token.encode()):
         raise ValueError("Use different values for COBRA_CHAT_TOKEN and COBRA_TOKEN.")
-    expected = {"/review": f"Bearer {token}".encode()}
+    review_auth = f"Bearer {token}".encode()
+    expected = {"/review": review_auth, REVIEW_JOBS_PATH: review_auth}
+    jobs = ReviewJobs()
+    inference_lock = Lock()
     if chat_token:
         expected["/chat"] = f"Bearer {chat_token}".encode()
 
@@ -227,12 +279,39 @@ def main() -> None:
             super().setup()
             self.connection.settimeout(10)
 
+        def send_json(self, status: int, response: dict) -> None:
+            body = json.dumps(response, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def authorized(self, token: bytes) -> bool:
+            if compare_digest(self.headers.get("Authorization", "").encode(), token):
+                return True
+            self.send_error(401)
+            return False
+
+        def do_GET(self) -> None:
+            match = JOB_PATH.fullmatch(self.path)
+            if match is None:
+                self.send_error(404)
+                return
+            if not self.authorized(review_auth):
+                return
+            result = jobs.status(match[1])
+            if result is None:
+                self.send_error(404, "Unknown or expired review job")
+                return
+            self.send_json(200, result)
+
         def do_POST(self) -> None:
             if self.path not in expected:
                 self.send_error(404)
                 return
-            if not compare_digest(self.headers.get("Authorization", "").encode(), expected[self.path]):
-                self.send_error(401)
+            if not self.authorized(expected[self.path]):
                 return
 
             try:
@@ -316,45 +395,49 @@ def main() -> None:
                     return
                 field = "review"
 
+            def complete(model_client) -> dict:
+                return model_response(
+                    model_client, model, messages, field=field,
+                    output_schema=output_schema, changed_files=changed_files,
+                )
+
+            if self.path == REVIEW_JOBS_PATH:
+                def background_review() -> dict:
+                    with inference_lock:
+                        background_client = ollama_client(timeout=JOB_MODEL_TIMEOUT)
+                        try:
+                            return complete(background_client)
+                        finally:
+                            background_client.close()
+
+                job_id = jobs.submit(background_review)
+                if job_id is None:
+                    self.send_error(503, "Review queue is full")
+                    return
+                self.send_json(202, {"job_id": job_id})
+                return
+
+            if not inference_lock.acquire(blocking=False):
+                self.send_error(503, "Cobra is running another request")
+                return
             try:
-                if self.path == "/review":
-                    answer = run_review(
-                        client, model, messages, output_schema=output_schema
-                    )
-                elif self.path == "/chat":
-                    answer = run_chat(client, model, messages)
-                else:
-                    self.send_error(404)
-                    return
-            except (ConnectionError, HTTPError, ResponseError, ValueError):
-                self.send_error(502, "Ollama request failed")
+                response = complete(client)
+            except ReviewFailure as error:
+                self.send_error(502, str(error))
                 return
-            reply = (answer.content or "").strip()
-            if not reply:
-                self.send_error(502, "Ollama returned an empty response")
-                return
-
-            if output_schema is not None:
-                response = parse_review(reply, changed_files)
-                if response is None:
-                    self.send_error(502, "Ollama returned invalid review JSON")
-                    return
-            else:
-                response = {field: reply}
-
-            body = json.dumps(response, ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            finally:
+                inference_lock.release()
+            self.send_json(200, response)
 
         def log_message(self, format: str, *args: object) -> None:
             pass
 
     with HTTPServer(("127.0.0.1", 8080), ReviewHandler) as server:
         print("Cobra API listening on http://127.0.0.1:8080", flush=True)
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            jobs.close()
 
 
 if __name__ == "__main__":

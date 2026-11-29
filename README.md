@@ -105,6 +105,24 @@ branch, then open a PR from `demo/caller-regression`. The generated
 **Sandbox tests** workflow runs the report tests on a GitHub-hosted runner
 with read-only permissions. Cobra can independently review the same PR.
 
+### Background PR reviews
+
+The workflow and `make review-local` submit to `POST /review/jobs`, then poll
+`GET /review/jobs/<job_id>` with the same review token. A submission returns
+HTTP 202 after validation. Cobra runs one review at a time and can queue one
+additional review. The host retains job results in memory for up to 15 minutes
+from submission. Restarting `make serve` clears them.
+
+Each HTTP request has its own 15-second connection and response timeouts.
+The client stops polling after 12 minutes, and the GitHub Actions job has a
+15-minute deadline. Ollama has a separate four-minute timeout per background
+model call. A full queue returns HTTP 503.
+
+Restart the host with the new server before enabling the updated workflow.
+The current tunnel URL and credentials can be reused. If the workflow is
+installed in another repo, update its workflow and copy
+`scripts/request_review.py` to the trusted base branch.
+
 ### Test a review through the host
 
 Run `make test-review` with the host's HTTPS base URL in `COBRA_URL` and its

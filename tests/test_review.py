@@ -1,14 +1,13 @@
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
 from unittest.mock import Mock
 
-import httpx
 import pytest
 from ollama import ChatResponse, Message
 
 from agent_cobra import api
+from scripts import request_review
 
 
 @pytest.fixture
@@ -149,23 +148,8 @@ def request_live_review(pr_payload, post_json):
 
     remote_url = os.getenv("COBRA_URL", "").strip()
     if remote_url:
-        url = urlsplit(remote_url)
-        assert (
-            url.scheme == "https"
-            and url.hostname
-            and url.username is None
-            and url.path in ("", "/")
-            and not url.query
-            and not url.fragment
-        ), "Set COBRA_URL to the HTTPS Cobra base URL, without /review"
-        response = httpx.post(
-            f"{remote_url.rstrip('/')}/review",
-            headers={"Authorization": f"Bearer {token}"},
-            json=pr_payload,
-            timeout=100.0,
-            follow_redirects=False,
-        )
-        return response.status_code, response.text
+        result = request_review.request_review(remote_url, token, pr_payload)
+        return 200, json.dumps(result)
 
     assert os.getenv("OLLAMA_BASE_URL"), "Set OLLAMA_BASE_URL in .env for a local review"
     assert os.getenv("OLLAMA_MODEL"), "Set OLLAMA_MODEL in .env for a local review"
@@ -178,19 +162,15 @@ def test_live_review_uses_configured_server(monkeypatch, pr_payload):
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
     monkeypatch.delenv("OLLAMA_MODEL", raising=False)
     local_post = Mock()
-    remote_post = Mock(return_value=httpx.Response(200, json={"review": "Remote review"}))
-    monkeypatch.setattr(httpx, "post", remote_post)
+    remote_post = Mock(return_value={"review": "Remote review"})
+    monkeypatch.setattr(request_review, "request_review", remote_post)
 
     status, body = request_live_review(pr_payload, local_post)
 
     assert (status, json.loads(body)) == (200, {"review": "Remote review"})
     local_post.assert_not_called()
     remote_post.assert_called_once_with(
-        "https://cobra.example.com/review",
-        headers={"Authorization": "Bearer review-test-token"},
-        json=pr_payload,
-        timeout=100.0,
-        follow_redirects=False,
+        "https://cobra.example.com/", "review-test-token", pr_payload,
     )
 
 

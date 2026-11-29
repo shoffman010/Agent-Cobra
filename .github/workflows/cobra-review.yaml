@@ -19,7 +19,7 @@ jobs:
     # Never check out or execute code from the PR head.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
 
     steps:
       - name: Fetch PR data
@@ -106,12 +106,7 @@ jobs:
               diff: $diff,
               dependencies: $dependencies
             }' |
-          curl --silent --show-error --fail --proto '=https' --max-time 110 \
-            --header "Authorization: Bearer $COBRA_TOKEN" \
-            --header 'Content-Type: application/json' \
-            --data-binary @- \
-            --output "$RUNNER_TEMP/cobra-response.json" \
-            "${COBRA_URL%/}/review"
+          python3 -I scripts/request_review.py > "$RUNNER_TEMP/cobra-response.json"
 
           # Check the backend response before passing it to the preparation script.
           jq -e '

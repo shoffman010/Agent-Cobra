@@ -1,15 +1,13 @@
 import json
+from threading import Event
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock
-from urllib.parse import urlsplit
-
-import httpx
 import pytest
 from ollama import ChatResponse, Message
 
 from agent_cobra import api
-from scripts import target_repo
+from scripts import request_review, target_repo
 
 
 def git(target: Path, *args: str) -> None:
@@ -61,42 +59,26 @@ def test_install_conflict_leaves_other_files_unwritten(checkout):
     assert not (checkout / target_repo.CI_FILES[0]).exists()
 
 
-def test_preview_sends_committed_caller_context_to_cobra(checkout, monkeypatch, post_json):
+def test_preview_sends_committed_caller_context_to_cobra(checkout, monkeypatch, cobra_server):
     monkeypatch.setenv("COBRA_REPO", "example/project")
     monkeypatch.setenv("COBRA_TOKEN", "test-review-token")
-    monkeypatch.setenv("COBRA_URL", "https://cobra.example.com")
     monkeypatch.setenv("OLLAMA_MODEL", "test-model")
     monkeypatch.delenv("COBRA_CHAT_TOKEN", raising=False)
     model = Mock()
     model.chat.return_value = ChatResponse(
         message=Message(role="assistant", content="The unchanged caller iterates over None.")
     )
-    monkeypatch.setattr(api, "ollama_client", lambda: model)
+    monkeypatch.setattr(api, "ollama_client", lambda **kwargs: model)
 
-    def route_to_test_server(url, *, headers, json, timeout, follow_redirects):
-        # Use the actual HTTP handler on an ephemeral port in place of the tunnel.
-        status, body = post_json(
-            urlsplit(url).path,
-            headers["Authorization"].removeprefix("Bearer "),
-            json,
-        )
-        return httpx.Response(status, text=body, request=httpx.Request("POST", url))
-
-    post = Mock(side_effect=route_to_test_server)
-    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(request_review, "sleep", lambda _: Event().wait(0.01))
     (checkout / "items.py").write_text("def load_items():\n    return ['uncommitted']\n")
 
     payload = target_repo.preview_payload(checkout, "example/project", "HEAD~1", "HEAD")
-    review = target_repo.request_review(payload)
+    with cobra_server() as port:
+        monkeypatch.setenv("COBRA_URL", f"http://127.0.0.1:{port}")
+        review = target_repo.request_review(payload)
 
     assert review == "The unchanged caller iterates over None."
-    post.assert_called_once_with(
-        "https://cobra.example.com/review",
-        headers={"Authorization": "Bearer test-review-token"},
-        json=payload,
-        timeout=100.0,
-        follow_redirects=False,
-    )
     assert payload["repository"] == "example/project"
     assert len(payload["head_sha"]) in (40, 64)
     assert "report.py" not in payload["diff"]

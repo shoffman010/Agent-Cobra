@@ -43,3 +43,32 @@ def post_json(monkeypatch):
         return status, body
 
     return post
+
+
+@pytest.fixture
+def cobra_server(monkeypatch):
+    from contextlib import contextmanager
+    from queue import Queue
+
+    @contextmanager
+    def running():
+        servers = Queue()
+        bind = api.HTTPServer
+
+        def ephemeral(address, handler):
+            server = bind((address[0], 0), handler)
+            servers.put(server)
+            return server
+
+        with monkeypatch.context() as setup:
+            setup.setattr(api, "HTTPServer", ephemeral)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                task = executor.submit(api.main)
+                server = servers.get(timeout=5)
+                try:
+                    yield server.server_port
+                finally:
+                    server.shutdown()
+                    task.result(timeout=5)
+
+    return running

@@ -90,7 +90,6 @@ def make_pr(repo: Path, files: dict[str, str | None]) -> str:
         [sys.executable, "-I", str(SCRIPT), "HEAD~1", "HEAD"],
         cwd=repo, capture_output=True, text=True, check=True,
     )
-    print(result.stdout)  # visible with `pytest -s`: the exact dependency content
     return result.stdout
 
 
@@ -99,47 +98,31 @@ def change_run(repo: Path) -> str:
     return make_pr(repo, {"src/pkg/app.py": app})
 
 
-def test_imported_function_is_included(repo):
+def test_extracts_referenced_dependencies_and_skips_unrelated_code(repo):
     out = change_run(repo)
+
     assert "### src/pkg/util.py: compute" in out
     assert "def compute(x):" in out
-
-
-def test_unused_function_is_left_out(repo):
-    out = change_run(repo)
-    assert "def unrelated" not in out
-
-
-def test_same_file_helpers_and_constants_are_followed(repo):
-    out = change_run(repo)
-    # compute -> _scale -> _base and RATE
     assert "def _scale(x):" in out
     assert "def _base(x):" in out
     assert "RATE = 0.1" in out
-
-
-def test_library_imports_are_ignored(repo):
-    out = change_run(repo)
-    assert "import os" not in out  # util.py's own imports aren't copied
-    assert "json" not in out  # app.py's stdlib import has no repo file
-
-
-def test_module_import_sends_the_module(repo):
-    out = change_run(repo)  # app.py has: from pkg import helpers
     assert "### src/pkg/helpers.py" in out
     assert "def helper():" in out
+    assert "def unrelated" not in out
+    assert "import os" not in out
+    assert "json" not in out
+    print("\nContext | resolved compute → _scale → _base + RATE, plus helpers")
+    print("  Skipped the unused function and standard-library imports.")
 
 
-def test_callers_of_changed_function_are_listed(repo):
+def test_resolves_callers_without_confusing_same_named_functions(repo):
     out = change_run(repo)
+
     assert "### Callers of run (changed in src/pkg/app.py)" in out
     assert "src/pkg/cli.py:4:    print(run())" in out
     assert "src/pkg/web.py:3:x = app.run()" in out
-
-
-def test_same_named_function_elsewhere_is_not_a_caller(repo):
-    out = change_run(repo)
     assert "src/pkg/other.py" not in out
+    print("\nCallers | cli.py:4 and web.py:3 matched app.run; same-named function excluded.")
 
 
 def test_dependency_changed_in_the_pr_is_not_repeated(repo):
@@ -155,13 +138,14 @@ def test_non_python_change_gives_no_output(repo):
     assert out.strip() == ""
 
 
-def test_size_limit_is_respected(repo, monkeypatch):
+def test_size_limit_marks_omitted_context(repo):
     big = "def compute(x):\n" + "    x += 1\n" * 6_000 + "    return x\n"
     write(repo, {"src/pkg/util.py": big})
     git(repo, "commit", "-qam", "big base")
     out = change_run(repo)
     assert "(more context omitted: size limit)" in out
     assert len(out) < 45_000
+    print(f"\nContext limit | {len(out):,} characters; omitted content marked.")
 
 
 # --- PRs that delete code or files ---------------------------------------------
@@ -209,11 +193,3 @@ def test_deleted_lines_inside_function_list_its_callers(repo):
     assert "### Callers of compute (changed in src/pkg/util.py)" in out
     assert "src/pkg/app.py:6:    return compute(1)" in out
     assert "Still uses" not in out  # compute still exists
-
-
-def test_diff_shows_the_deleted_content(repo):
-    make_pr(repo, {"src/pkg/helpers.py": None})
-    diff = git(repo, "diff", "HEAD~1...HEAD")  # what gh pr diff sends as "Diff to review"
-    print(diff)
-    assert "deleted file mode" in diff
-    assert "-def helper():" in diff

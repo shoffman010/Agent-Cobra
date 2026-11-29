@@ -99,6 +99,8 @@ def test_model_chooses_tools_over_several_rounds():
         "src/report.py:3: for item in load_items():"
     )
     assert len(tool_messages(client.chat.call_args_list[2])) == 2
+    print("\nTool loop | find_callers → read_file → final review")
+    print("  Final model call received both tool results.")
 
 
 def test_several_tools_in_one_round():

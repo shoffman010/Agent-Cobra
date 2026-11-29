@@ -46,13 +46,10 @@ def llm(monkeypatch) -> Mock:
 
 def sent_messages(llm: Mock) -> list[dict[str, str]]:
     llm.chat.assert_called_once()
-    messages = llm.chat.call_args.kwargs["messages"]
-    print("\n----- SYSTEM -----\n" + messages[0]["content"])  # visible with pytest -s
-    print("----- USER -----\n" + messages[-1]["content"])
-    return messages
+    return llm.chat.call_args.kwargs["messages"]
 
 
-def test_diff_and_dependencies_are_both_sent(llm, post_json):
+def test_review_prompt_puts_dependency_context_before_diff(llm, post_json):
     status, body = post_json(
         "/review",
         TOKEN,
@@ -64,11 +61,6 @@ def test_diff_and_dependencies_are_both_sent(llm, post_json):
     user = sent_messages(llm)[-1]["content"]
     assert f"## Dependency code\n{DEPENDENCIES}" in user
     assert f"## Diff to review\n{DIFF}" in user
-
-
-def test_dependencies_come_before_the_diff(llm, post_json):
-    post_json("/review", TOKEN, {"diff": DIFF, "dependencies": DEPENDENCIES})
-    user = sent_messages(llm)[-1]["content"]
     assert user.index("## Dependency code") < user.index("## Diff to review")
 
 
@@ -106,6 +98,7 @@ def test_dependencies_are_cut_at_40000_characters(llm, post_json):
     user = sent_messages(llm)[-1]["content"]
     assert "x" * 40_000 in user
     assert "x" * 40_001 not in user
+    print("\nPrompt limit | 45,000 dependency characters reduced to 40,000.")
 
 
 def test_large_context_window_is_requested(llm, post_json):
@@ -251,6 +244,7 @@ def test_structured_review_keeps_ast_context_and_builds_inline_payload(
     assert result["comments"][0]["line"] == 2
     assert result["comments"][0]["side"] == "RIGHT"
     assert result["comments"][0]["path"] == path
+    print("\nGitHub payload | valid items.py:R2 became line 2, RIGHT; R10 was dropped.")
 
 
 def test_structured_review_rejects_missing_metadata(llm, post_json):

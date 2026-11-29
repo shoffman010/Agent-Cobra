@@ -1,0 +1,78 @@
+"""Test the polling client with scripted responses and no network or sleeps."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from scripts import request_review
+
+BASE_URL = "https://cobra.example.com"
+TOKEN = "test-review-token"
+PAYLOAD = {"diff": "+pass"}
+JOB_ID = "a" * 32
+JOBS_PATH = "/review/jobs"
+POLL_PATH = f"{JOBS_PATH}/{JOB_ID}"
+
+
+@pytest.fixture
+def transport(monkeypatch):
+    send = Mock()
+    monkeypatch.setattr(request_review, "send_request", send)
+    monkeypatch.setattr(request_review, "sleep", lambda _: None)
+    return send
+
+
+def test_transient_poll_errors_recover_without_submitting_again(transport):
+    result = {"review": "Completed review", "inline_findings": []}
+    transport.side_effect = [
+        {"job_id": JOB_ID},
+        request_review.CobraHTTPError("GET", 524),
+        TimeoutError(),
+        {"status": "running"},
+        request_review.CobraHTTPError("GET", 503),
+        TimeoutError(),
+        {"status": "succeeded", "result": result},
+    ]
+    on_submit = Mock()
+
+    assert request_review.request_review(BASE_URL, TOKEN, PAYLOAD, on_submit=on_submit) == result
+
+    on_submit.assert_called_once_with(JOB_ID)
+    requests = [call.args[2:4] for call in transport.call_args_list]
+    assert requests == [("POST", JOBS_PATH), *[("GET", POLL_PATH)] * 6]
+    print("\nPolling recovery | POST once, then retry GET after transient failures.")
+    print("  A successful poll resets the retry count; the review completes.")
+
+
+def test_submission_timeout_does_not_replay_post(transport):
+    transport.side_effect = TimeoutError()
+
+    with pytest.raises(ValueError, match="Could not submit a review"):
+        request_review.request_review(BASE_URL, TOKEN, PAYLOAD)
+
+    assert [call.args[2:4] for call in transport.call_args_list] == [("POST", JOBS_PATH)]
+    print("\nSubmission timeout | one POST attempt; no duplicate job submitted.")
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        ("cancelling", "Cobra review was cancelled"),
+        ("cancelled", "Cobra review was cancelled"),
+        ("timed_out", "Cobra review exceeded its host-side deadline"),
+    ],
+    ids=["cancelling", "cancelled", "deadline"],
+)
+def test_unsuccessful_job_never_returns_a_review(transport, status, message):
+    transport.side_effect = [
+        {"job_id": JOB_ID},
+        {"status": status, "result": {"review": "Unexpected late result"}},
+    ]
+
+    with pytest.raises(ValueError, match=message):
+        request_review.request_review(BASE_URL, TOKEN, PAYLOAD)
+
+    assert [call.args[2:4] for call in transport.call_args_list] == [
+        ("POST", JOBS_PATH), ("GET", POLL_PATH),
+    ]
+    print(f"\nPolling stopped | {status}; no result returned.")

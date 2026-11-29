@@ -1,0 +1,20 @@
+{
+  "repository": "example/agent-cobra-demo",
+  "pr_number": 1,
+  "pr_title": "Change load_items for empty results",
+  "pr_body": "Return None when no items are available.",
+  "pr_url": "https://github.com/example/agent-cobra-demo/pull/1",
+  "author": "example-contributor",
+  "base_branch": "main",
+  "head_branch": "demo/empty-items",
+  "base_sha": "1111111111111111111111111111111111111111",
+  "head_sha": "2222222222222222222222222222222222222222",
+  "is_draft": false,
+  "labels": [],
+  "files": [
+    "items.py"
+  ],
+  "additions": 1,
+  "deletions": 1,
+  "diff": "diff --git a/items.py b/items.py\n--- a/items.py\n+++ b/items.py\n@@ -1,2 +1,2 @@\n def load_items() -> list[str]:\n-    return []\n+    return None\n"
+}

@@ -4,7 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from secrets import compare_digest
 
 from httpx import HTTPError
-from ollama import ResponseError
+from ollama import Client, Message, ResponseError
 
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
 
@@ -27,6 +27,22 @@ def chat_messages(payload: object) -> list[dict[str, str]] | None:
             return None
         validated.append({"role": role, "content": content})
     return validated
+
+
+def run_review(
+    client: Client,
+    model: str,
+    messages: list[dict[str, str]],
+) -> Message:
+    return client.chat(model=model, messages=messages).message
+
+
+def run_chat(
+    client: Client,
+    model: str,
+    messages: list[dict[str, str]],
+) -> Message:
+    return client.chat(model=model, messages=messages, options={"num_predict": 512}).message
 
 
 def main() -> None:
@@ -75,7 +91,6 @@ def main() -> None:
                 if messages is None:
                     self.send_error(400, "Expected alternating chat messages ending with a user turn")
                     return
-                options = {"num_predict": 512}
                 field = "reply"
             else:
                 diff = payload.get("diff") if isinstance(payload, dict) else None
@@ -92,11 +107,16 @@ def main() -> None:
                     },
                     {"role": "user", "content": diff},
                 ]
-                options = None
                 field = "review"
 
             try:
-                answer = client.chat(model=model, messages=messages, options=options).message
+                if self.path == "/review":
+                    answer = run_review(client, model, messages)
+                elif self.path == "/chat":
+                    answer = run_chat(client, model, messages)
+                else:
+                    self.send_error(404)
+                    return
             except (ConnectionError, HTTPError, ResponseError, ValueError):
                 self.send_error(502, "Ollama request failed")
                 return

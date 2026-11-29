@@ -1,4 +1,3 @@
-
 name: Cobra PR review
 
 on:
@@ -12,15 +11,15 @@ on:
         type: string
 
 permissions:
-  pull-requests: read
+  pull-requests: write
   contents: read
 
 jobs:
   review:
-    # Use the base workflow and review only the diff. Never execute PR code here.
+    # Never check out or execute code from the PR head.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
 
     steps:
       - name: Fetch PR data
@@ -29,6 +28,8 @@ jobs:
           PR: ${{ github.event.pull_request.number || inputs.pr }}
         shell: bash
         run: |
+          set -euo pipefail
+
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
 
           gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
@@ -38,12 +39,22 @@ jobs:
           gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" \
             > "$RUNNER_TEMP/pr.diff"
 
+      # This checks out trusted code from the repository's default branch.
+      # Do not change ref to the PR head SHA or PR branch.
+      - name: Checkout trusted scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
       - name: Request Cobra review
         env:
           COBRA_URL: ${{ secrets.COBRA_URL }}
           COBRA_TOKEN: ${{ secrets.COBRA_TOKEN }}
         shell: bash
         run: |
+          set -euo pipefail
+
           : "${COBRA_URL:?Set the COBRA_URL secret}"
           : "${COBRA_TOKEN:?Set the COBRA_TOKEN secret}"
 
@@ -69,8 +80,65 @@ jobs:
               deletions: $pr[0].deletions,
               diff: $diff
             }' |
-          curl --silent --fail --proto '=https' --max-time 110 \
+          curl --silent --show-error --fail --proto '=https' --max-time 110 \
             --header "Authorization: Bearer $COBRA_TOKEN" \
             --header 'Content-Type: application/json' \
-            --data-binary @- "${COBRA_URL%/}/review" |
-          jq -er '.review | strings | select(length > 0)' >> "$GITHUB_STEP_SUMMARY"
+            --data-binary @- \
+            --output "$RUNNER_TEMP/cobra-response.json" \
+            "${COBRA_URL%/}/review"
+
+          # Check the backend response before passing it to the preparation script.
+          jq -e '
+            (.review | type == "string" and length > 0 and length <= 5000) and
+            (.inline_findings | type == "array" and length <= 20)
+          ' "$RUNNER_TEMP/cobra-response.json" > /dev/null
+
+      - name: Prepare GitHub review payload
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 scripts/prepare_github_review.py \
+            --cobra-response "$RUNNER_TEMP/cobra-response.json" \
+            --pr-metadata "$RUNNER_TEMP/pr.json" \
+            --diff "$RUNNER_TEMP/pr.diff" \
+            --output "$RUNNER_TEMP/github-review.json"
+
+      - name: Add overall review to workflow summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -r '.body' "$RUNNER_TEMP/github-review.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify PR has not changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ANALYZED_HEAD_SHA="$(jq -r '.headRefOid' "$RUNNER_TEMP/pr.json")"
+          CURRENT_HEAD_SHA="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq '.headRefOid')"
+
+          if [[ "$CURRENT_HEAD_SHA" != "$ANALYZED_HEAD_SHA" ]]; then
+            echo "::error::The PR changed while Cobra was reviewing it. No review was published."
+            exit 1
+          fi
+
+      - name: Publish review to Pull Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+
+          gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            --input "$RUNNER_TEMP/github-review.json" \
+            "/repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
+            > "$RUNNER_TEMP/github-review-response.json"

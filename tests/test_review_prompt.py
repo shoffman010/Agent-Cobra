@@ -1,5 +1,9 @@
-"""Tests for the /review prompt in src/agent_cobra/api.py: how the diff and dependency
-code are put into the message that is sent to the LLM. Ollama is mocked, nothing is sent."""
+"""Tests for the /review prompt in src/agent_cobra/api.py.
+
+These tests verify how the diff and dependency code are sent to the LLM.
+Ollama is mocked, so no real model request is made.
+"""
+
 import json
 from unittest.mock import Mock
 
@@ -30,8 +34,12 @@ def llm(monkeypatch) -> Mock:
     monkeypatch.setenv("OLLAMA_MODEL", "test-model")
     monkeypatch.setenv("COBRA_TOKEN", TOKEN)
     monkeypatch.delenv("COBRA_CHAT_TOKEN", raising=False)
+    monkeypatch.delenv("COBRA_REPO", raising=False)
+
     client = Mock()
-    client.chat.return_value = ChatResponse(message=Message(role="assistant", content="Stub review"))
+    client.chat.return_value = ChatResponse(
+        message=Message(role="assistant", content="Stub review")
+    )
     monkeypatch.setattr(api, "ollama_client", lambda: client)
     return client
 
@@ -39,13 +47,17 @@ def llm(monkeypatch) -> Mock:
 def sent_messages(llm: Mock) -> list[dict[str, str]]:
     llm.chat.assert_called_once()
     messages = llm.chat.call_args.kwargs["messages"]
-    print("\n----- SYSTEM -----\n" + messages[0]["content"])  # visible with `pytest -s`
+    print("\n----- SYSTEM -----\n" + messages[0]["content"])  # visible with pytest -s
     print("----- USER -----\n" + messages[-1]["content"])
     return messages
 
 
 def test_diff_and_dependencies_are_both_sent(llm, post_json):
-    status, body = post_json("/review", TOKEN, {"diff": DIFF, "dependencies": DEPENDENCIES})
+    status, body = post_json(
+        "/review",
+        TOKEN,
+        {"diff": DIFF, "dependencies": DEPENDENCIES},
+    )
 
     assert status == 200, body
     assert json.loads(body) == {"review": "Stub review"}
@@ -75,13 +87,21 @@ def test_missing_dependencies_are_shown_as_none(llm, post_json):
 
 
 def test_non_text_dependencies_are_ignored(llm, post_json):
-    status, _ = post_json("/review", TOKEN, {"diff": DIFF, "dependencies": ["not", "text"]})
+    status, _ = post_json(
+        "/review",
+        TOKEN,
+        {"diff": DIFF, "dependencies": ["not", "text"]},
+    )
     assert status == 200
     assert "## Dependency code\n(none)" in sent_messages(llm)[-1]["content"]
 
 
 def test_dependencies_are_cut_at_40000_characters(llm, post_json):
-    status, _ = post_json("/review", TOKEN, {"diff": DIFF, "dependencies": "x" * 45_000})
+    status, _ = post_json(
+        "/review",
+        TOKEN,
+        {"diff": DIFF, "dependencies": "x" * 45_000},
+    )
     assert status == 200
     user = sent_messages(llm)[-1]["content"]
     assert "x" * 40_000 in user
@@ -90,18 +110,34 @@ def test_dependencies_are_cut_at_40000_characters(llm, post_json):
 
 def test_large_context_window_is_requested(llm, post_json):
     post_json("/review", TOKEN, {"diff": DIFF, "dependencies": DEPENDENCIES})
-    assert llm.chat.call_args.kwargs["options"] == {"num_ctx": 32768}
+    assert llm.chat.call_args.kwargs["options"]["num_ctx"] == 32_768
 
 
-@pytest.mark.parametrize("payload", [{}, {"diff": ""}, {"diff": "   "}, {"diff": "x" * (api.MAX_REVIEW_DIFF_CHARS + 1)}])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"diff": ""},
+        {"diff": "   "},
+        {"diff": "x" * (api.MAX_REVIEW_DIFF_CHARS + 1)},
+    ],
+)
 def test_missing_or_oversized_diff_is_rejected(llm, post_json, payload):
-    status, _ = post_json("/review", TOKEN, {**payload, "dependencies": DEPENDENCIES})
+    status, _ = post_json(
+        "/review",
+        TOKEN,
+        {**payload, "dependencies": DEPENDENCIES},
+    )
     assert status == 400
     llm.chat.assert_not_called()
 
 
 def test_wrong_token_is_rejected(llm, post_json):
-    status, _ = post_json("/review", "wrong-token", {"diff": DIFF, "dependencies": DEPENDENCIES})
+    status, _ = post_json(
+        "/review",
+        "wrong-token",
+        {"diff": DIFF, "dependencies": DEPENDENCIES},
+    )
     assert status == 401
     llm.chat.assert_not_called()
 
@@ -116,7 +152,11 @@ def test_diff_at_review_limit_is_sent(llm, post_json):
     assert llm.chat.call_args.kwargs["messages"][-1]["content"].endswith(diff)
 
 
-def test_structured_review_keeps_ast_context_and_builds_inline_payload(llm, post_json):
+def test_structured_review_keeps_ast_context_and_builds_inline_payload(
+    llm,
+    post_json,
+    caplog,
+):
     path = "items.py"
     diff = (
         "diff --git a/items.py b/items.py\n"
@@ -126,10 +166,20 @@ def test_structured_review_keeps_ast_context_and_builds_inline_payload(llm, post
         "-    return []\n"
         "+    return None\n"
     )
+    annotated_diff = (
+        "diff --git a/items.py b/items.py\n"
+        "--- a/items.py\n"
+        "+++ b/items.py\n"
+        "@@ -2 +2 @@\n"
+        "L2 | -    return []\n"
+        "R2 | +    return None\n"
+    )
+
+    # The LLM-facing contract uses line_ref. The Python backend converts it
+    # to GitHub's line/side fields after validating it against the parsed diff.
     finding = {
         "path": path,
-        "line": 2,
-        "side": "RIGHT",
+        "line_ref": "R2",
         "title": "Callers receive None",
         "category": "bug",
         "severity": "high",
@@ -140,56 +190,90 @@ def test_structured_review_keeps_ast_context_and_builds_inline_payload(llm, post
     llm.chat.return_value = ChatResponse(
         message=Message(
             role="assistant",
-            content=json.dumps({
-                "review": "The return value regresses an unchanged caller.",
-                "inline_findings": [finding, {**finding, "line": 10}],
-            }),
+            content=json.dumps(
+                {
+                    "review": "The return value regresses an unchanged caller.",
+                    # R10 is deliberately invalid: this diff only contains R2.
+                    "inline_findings": [finding, {**finding, "line_ref": "R10"}],
+                }
+            ),
         )
     )
     dependencies = "report.py:4: for item in load_items():"
 
-    status, body = post_json("/review", TOKEN, {
-        "review_format": "github_review",
-        "repository": "example/project",
-        "pr_number": 1,
-        "pr_title": "Change load_items",
-        "files": [path],
-        "diff": diff,
-        "dependencies": dependencies,
-    })
+    status, body = post_json(
+        "/review",
+        TOKEN,
+        {
+            "review_format": "github_review",
+            "repository": "example/project",
+            "pr_number": 1,
+            "pr_title": "Change load_items",
+            "files": [path],
+            "diff": diff,
+            "dependencies": dependencies,
+        },
+    )
 
     assert status == 200, body
     call = llm.chat.call_args.kwargs
     assert call["format"] == api.REVIEW_SCHEMA
     assert call["options"]["num_ctx"] == 32_768
-    assert json.loads(call["messages"][-1]["content"]) == {
+
+    sent_context = json.loads(call["messages"][-1]["content"])
+    assert sent_context == {
         "pr_title": "Change load_items",
         "pr_description": "",
         "dependencies": dependencies,
-        "diff": diff,
+        "diff": annotated_diff,
     }
+
+    # The invalid R10 finding is discarded by backend validation, while the
+    # valid R2 finding is normalized to the GitHub API's line/side format.
+    cobra_response = json.loads(body)
+    assert cobra_response["review"] == "The return value regresses an unchanged caller."
+    assert len(cobra_response["inline_findings"]) == 1
+    assert cobra_response["inline_findings"][0]["line"] == 2
+    assert cobra_response["inline_findings"][0]["side"] == "RIGHT"
+    assert "line_ref" not in cobra_response["inline_findings"][0]
+    assert "Skipping invalid inline finding at index 1" in caplog.text
+
     sha = "1" * 40
     result, warnings = build_github_review_payload(
-        json.loads(body), {"headRefOid": sha, "files": [{"path": path}]}, diff,
+        cobra_response,
+        {"headRefOid": sha, "files": [{"path": path}]},
+        diff,
     )
     assert result["commit_id"] == sha
     assert result["event"] == "COMMENT"
-    assert len(result["comments"]) == len(warnings) == 1
+    assert len(result["comments"]) == 1
+    assert warnings == []
     assert result["comments"][0]["line"] == 2
+    assert result["comments"][0]["side"] == "RIGHT"
     assert result["comments"][0]["path"] == path
 
 
 def test_structured_review_rejects_missing_metadata(llm, post_json):
-    status, _ = post_json("/review", TOKEN, {
-        "review_format": "github_review", "diff": DIFF,
-    })
+    status, _ = post_json(
+        "/review",
+        TOKEN,
+        {
+            "review_format": "github_review",
+            "diff": DIFF,
+        },
+    )
 
     assert status == 400
     llm.chat.assert_not_called()
 
 
 @pytest.mark.parametrize("payload_repo", [None, "someone/other"])
-def test_review_rejects_unauthorized_repository(monkeypatch, llm, post_json, payload_repo):
+def test_review_rejects_unauthorized_repository(
+    monkeypatch,
+    llm,
+    post_json,
+    payload_repo,
+):
     monkeypatch.setenv("COBRA_REPO", "example/project")
     payload = {"diff": DIFF}
     if payload_repo is not None:
@@ -204,7 +288,12 @@ def test_review_rejects_unauthorized_repository(monkeypatch, llm, post_json, pay
 def test_review_accepts_configured_repository(monkeypatch, llm, post_json):
     monkeypatch.setenv("COBRA_REPO", "example/Project")
 
-    status, body = post_json("/review", TOKEN, {"repository": "Example/project", "diff": DIFF})
+    status, body = post_json(
+        "/review",
+        TOKEN,
+        {"repository": "Example/project", "diff": DIFF},
+    )
 
     assert status == 200, body
     llm.chat.assert_called_once()
+

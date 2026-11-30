@@ -13,6 +13,7 @@ const labels = {
 let snapshot;
 let selectedId;
 let connected = false;
+let controlPending = false;
 
 setLayout();
 window.addEventListener("hashchange", setLayout);
@@ -23,6 +24,14 @@ byId("pop-out").addEventListener("click", () => {
   } else {
     location.hash = "compact";
   }
+});
+
+byId("copy-job-id").addEventListener("click", copyJobId);
+byId("stop-reviews").addEventListener("click", () => sendControl("/control/stop", "Reviews paused."));
+byId("resume-reviews").addEventListener("click", () => sendControl("/control/resume", "Reviews resumed."));
+byId("cancel-review").addEventListener("click", () => {
+  const id = byId("full-job-id").textContent;
+  if (id) sendControl(`/control/jobs/${id}/cancel`, "Cancellation requested.");
 });
 
 renderConnection(false, "Connecting");
@@ -36,22 +45,77 @@ byId("jobs").addEventListener("click", (event) => {
   }
 });
 
+async function copyJobId() {
+  const id = byId("full-job-id").textContent;
+  if (!id) return;
+
+  let status;
+  try {
+    await navigator.clipboard.writeText(id);
+    status = "Copied";
+  } catch {
+    status = "Select the ID to copy it manually.";
+  }
+  if (byId("full-job-id").textContent === id) byId("copy-status").textContent = status;
+}
+
 function setLayout() {
   const compact = location.hash === "#compact";
   document.body.classList.toggle("compact", compact);
   byId("pop-out").hidden = compact;
 }
 
+async function sendControl(path, success) {
+  if (!connected || controlPending || !snapshot?.control_token) return;
+  controlPending = true;
+  updateControlButtons();
+  const feedback = byId("control-feedback");
+  feedback.textContent = "";
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "X-Cobra-Control": snapshot.control_token },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (response.status === 409) {
+      feedback.textContent = "This review has already finished.";
+    } else if (!response.ok) {
+      feedback.textContent = "Control request rejected. Refresh and try again.";
+    } else {
+      await refreshSnapshot();
+      feedback.textContent = success;
+    }
+  } catch {
+    feedback.textContent = "Could not confirm the change. Check the monitor status.";
+  } finally {
+    controlPending = false;
+    updateControlButtons();
+  }
+}
+
+function updateControlButtons() {
+  const unavailable = !connected || controlPending || !snapshot?.control_token;
+  for (const id of ["stop-reviews", "resume-reviews", "cancel-review"]) {
+    byId(id).disabled = unavailable;
+  }
+}
+
+async function refreshSnapshot() {
+  const response = await fetch("/state", { cache: "no-store", signal: AbortSignal.timeout(2500) });
+  if (!response.ok) throw new Error(response.status);
+  snapshot = await response.json();
+  render(snapshot);
+}
+
 async function poll() {
   try {
-    const response = await fetch("/state", { cache: "no-store", signal: AbortSignal.timeout(2500) });
-    if (!response.ok) throw new Error(response.status);
-    snapshot = await response.json();
-    render(snapshot);
+    if (controlPending) return;
+    await refreshSnapshot();
     renderConnection(true, "Live");
   } catch {
     renderConnection(false, "Reconnecting");
   } finally {
+    updateControlButtons();
     setTimeout(poll, 1000);
   }
 }
@@ -65,6 +129,9 @@ function renderConnection(live, label) {
 }
 
 function render(data) {
+  byId("stop-reviews").hidden = !data.control_token || data.paused;
+  byId("resume-reviews").hidden = !data.control_token || !data.paused;
+  byId("review-mode").textContent = data.paused ? "New reviews paused" : "";
   byId("worker").textContent = data.worker_busy ? "Busy" : "Idle";
   byId("worker").dataset.busy = String(data.worker_busy);
   byId("waiting").textContent = data.queued;
@@ -83,6 +150,15 @@ function render(data) {
 
   byId("waiting-for-job").hidden = data.jobs.length !== 0;
   byId("selection").textContent = selected ? jobLabel(selected) : "No job selected";
+  const fullId = byId("full-job-id");
+  const id = selected?.id ?? "";
+  byId("job-details").hidden = !selected;
+  byId("cancel-review").hidden = !data.control_token
+    || !["queued", "running"].includes(selected?.status);
+  if (fullId.textContent !== id) {
+    fullId.textContent = id;
+    byId("copy-status").textContent = "";
+  }
   byId("elapsed").hidden = !selected;
   byId("elapsed").textContent = selected ? `${formatTime(selected.elapsed)} elapsed` : "";
   const events = selected?.events ?? [];

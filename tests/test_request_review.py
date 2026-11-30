@@ -76,3 +76,22 @@ def test_unsuccessful_job_never_returns_a_review(transport, status, message):
         ("POST", JOBS_PATH), ("GET", POLL_PATH),
     ]
     print(f"\nPolling stopped | {status}; no result returned.")
+
+
+@pytest.mark.parametrize(
+    ("args", "method", "base_url", "path", "response"),
+    [
+        (["--kill", JOB_ID], "DELETE", "http://127.0.0.1:8080", POLL_PATH, {"status": "cancelling"}),
+        (["--kill"], "POST", "http://127.0.0.1:8081", "/control/stop", {"paused": True}),
+        (["--resume"], "POST", "http://127.0.0.1:8081", "/control/resume", {"paused": False}),
+    ],
+)
+def test_kill_switch_commands_only_contact_localhost(monkeypatch, transport, args, method, base_url, path, response):
+    monkeypatch.setenv("COBRA_URL", BASE_URL)
+    monkeypatch.setenv("COBRA_TOKEN", TOKEN)
+    monkeypatch.setattr(request_review.sys, "argv", ["request_review.py", *args])
+    transport.return_value = response
+
+    request_review.main()
+
+    assert transport.call_args.args[:4] == (base_url, TOKEN, method, path)

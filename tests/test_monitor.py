@@ -7,6 +7,7 @@ from threading import Event
 from ollama import ChatResponse, Message
 
 from agent_cobra import api, monitor
+from scripts import request_review
 
 
 def request(port, method, path, *, payload=None, headers=None):
@@ -93,3 +94,93 @@ def test_monitor_follows_a_review_on_a_separate_listener(monkeypatch, cobra_serv
             Event().wait(0.01)
         assert job["events"][-1]["kind"] == "succeeded"
         assert "private final review" not in body
+
+
+def test_monitor_stops_reviews_and_resumes_with_local_controls(monkeypatch, cobra_server):
+    monitor_ports = Queue()
+    server_type = monitor.HTTPServer
+
+    def bind(address, handler):
+        server = server_type((address[0], 0), handler)
+        monitor_ports.put(server.server_port)
+        return server
+
+    monkeypatch.setattr(monitor, "HTTPServer", bind)
+    monkeypatch.setenv("COBRA_MONITOR", "1")
+    monkeypatch.setenv("COBRA_TOKEN", "local-test-review-token")
+    monkeypatch.setenv("OLLAMA_MODEL", "test-model")
+    monkeypatch.delenv("COBRA_REPO", raising=False)
+    monkeypatch.delenv("COBRA_CHAT_TOKEN", raising=False)
+
+    model_waiting, release = Event(), Event()
+
+    class FakeModel:
+        def chat(self, **kwargs):
+            model_waiting.set()
+            assert release.wait(3)
+            return ChatResponse(message=Message(role="assistant", content="Late review"))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(api, "ollama_client", lambda **kwargs: FakeModel())
+    auth = {"Authorization": "Bearer local-test-review-token"}
+
+    with cobra_server() as api_port:
+        monitor_port = monitor_ports.get(timeout=3)
+        monkeypatch.setattr(request_review, "LOCAL_MONITOR", f"http://127.0.0.1:{monitor_port}")
+
+        def submit(path="/review/jobs"):
+            return request(api_port, "POST", path, headers=auth, payload={"diff": "+pass"})
+
+        def status(job_id):
+            _, body = request(api_port, "GET", f"/review/jobs/{job_id}", headers=auth)
+            return json.loads(body)
+
+        def accepted():
+            code, body = submit()
+            assert code == 202
+            return json.loads(body)["job_id"]
+
+        try:
+            running = accepted()
+            assert model_waiting.wait(3)
+            queued = accepted()
+            _, state = request(monitor_port, "GET", "/state")
+            browser_headers = {
+                "Origin": f"http://127.0.0.1:{monitor_port}",
+                "X-Cobra-Control": json.loads(state)["control_token"],
+            }
+
+            assert request(monitor_port, "POST", "/control/stop")[0] == 403
+            assert request(monitor_port, "POST", "/control/stop", headers={
+                **browser_headers, "Origin": "https://example.com",
+            })[0] == 403
+            assert request(monitor_port, "POST", "/control/stop", headers={
+                **browser_headers, "Host": "example.com",
+            })[0] == 403
+            assert request(api_port, "POST", "/control/stop", headers=auth)[0] == 404
+            assert status(running)["status"] == "running"
+
+            assert request(monitor_port, "POST", f"/control/jobs/{queued}/cancel",
+                           headers=browser_headers)[0] == 200
+            assert status(queued) == {"status": "cancelled"}
+            queued = accepted()
+
+            assert request(monitor_port, "POST", "/control/stop", headers=browser_headers)[0] == 200
+            assert status(running) == {"status": "cancelling"}
+            assert status(queued) == {"status": "cancelled"}
+            assert submit()[0] == 503
+            assert submit("/review")[0] == 503
+        finally:
+            release.set()
+
+        for _ in range(100):
+            if status(running)["status"] == "cancelled":
+                break
+            Event().wait(0.01)
+        assert status(running) == {"status": "cancelled"}
+
+        assert request_review.control_local_reviews("local-test-review-token", resume=True) == {"paused": False}
+        assert accepted()
+        print("\nKill switch | running and queued reviews cancelled; new reviews blocked until resume.")

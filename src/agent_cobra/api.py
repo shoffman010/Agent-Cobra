@@ -18,7 +18,7 @@ from ollama import Client, Message, ResponseError
 
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
 from .monitor import serve_monitor
-from .review.jobs import JobControl, ReviewFailure, ReviewJobs
+from .review.jobs import JobControl, JobStopped, ReviewFailure, ReviewJobs, ReviewsPaused
 from .review.request import (
     MAX_DEPENDENCIES_CHARS as MAX_DEPENDENCIES_CHARS,
     MAX_REVIEW_DIFF_CHARS as MAX_REVIEW_DIFF_CHARS,
@@ -63,6 +63,7 @@ def main() -> None:
             with serve_monitor(
                 state.jobs,
                 enabled=os.getenv("COBRA_MONITOR") == "1",
+                review_auth=review_auth,
                 open_browser=os.getenv("COBRA_MONITOR_OPEN") == "1",
             ):
                 server.serve_forever()
@@ -96,6 +97,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self.handle_review(review)
         except RequestError as error:
             self.send_error(error.status, str(error))
+        except ReviewsPaused:
+            self.send_error(503, "Cobra reviews are paused")
 
     def do_GET(self) -> None:
         job_id = self.job_id()
@@ -129,7 +132,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.send_json(202, {"job_id": job_id})
             return
 
-        self.run_now(partial(run_prepared_review, self.state.client, self.state.model, review))
+        self.run_now(partial(self.run_inline_review, review))
+
+    def run_inline_review(self, review: PreparedReview) -> dict:
+        with self.state.jobs.inline_review() as control:
+            return run_prepared_review(self.state.client, self.state.model, review, control)
 
     def handle_chat(self, payload: object) -> None:
         messages = chat_messages(payload)
@@ -145,6 +152,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
             response = work()
         except ReviewFailure as error:
             self.send_error(502, str(error))
+            return
+        except JobStopped:
+            self.send_error(409, "Cobra review stopped")
             return
         finally:
             self.state.inference_lock.release()

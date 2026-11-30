@@ -1,4 +1,4 @@
-.PHONY: init serve tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
+.PHONY: init serve serve-monitor tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
 
 BASE ?= HEAD~1
 HEAD ?= HEAD
@@ -20,6 +20,9 @@ init:
 
 serve:
 	@$(COBRA_SOURCE) $(COBRA_PYTHON) -m agent_cobra.api
+
+serve-monitor:
+	@COBRA_MONITOR=1 $(COBRA_SOURCE) $(COBRA_PYTHON) -m agent_cobra.api
 
 tunnel:
 	$(call ensure_tool,cloudflared)

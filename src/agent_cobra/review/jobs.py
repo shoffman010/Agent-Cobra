@@ -2,9 +2,11 @@
 
 import json
 import logging
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from threading import Event, Lock
 from time import monotonic
 from uuid import uuid4
@@ -13,6 +15,7 @@ MAX_ACTIVE = 2
 MAX_STORED = 32
 JOB_TTL = 15 * 60
 JOB_DEADLINE = 10 * 60
+MAX_JOB_EVENTS = 32
 LOGGER = logging.getLogger(__name__)
 
 
@@ -28,6 +31,11 @@ class JobStopped(Exception):
 class JobControl:
     deadline: float
     cancelled: Event = field(default_factory=Event)
+    on_progress: Callable[[dict], None] | None = None
+
+    def progress(self, kind: str, **fields: str | int) -> None:
+        if self.on_progress is not None:
+            self.on_progress({"kind": kind, **fields})
 
     def check(self) -> None:
         if self.cancelled.is_set() or monotonic() >= self.deadline:
@@ -41,6 +49,9 @@ class JobControl:
 @dataclass
 class ReviewJob:
     control: JobControl
+    submitted_at: float
+    pr_number: int | None
+    events: deque = field(default_factory=lambda: deque(maxlen=MAX_JOB_EVENTS))
     state: str = "queued"
     future: Future | None = None
     finished_at: float | None = None
@@ -54,7 +65,7 @@ class ReviewJobs:
         self._lock = Lock()
         self._jobs: dict[str, ReviewJob] = {}
 
-    def submit(self, review: Callable[[JobControl], dict]) -> str | None:
+    def submit(self, review: Callable[[JobControl], dict], *, pr_number: int | None = None) -> str | None:
         with self._lock:
             now = monotonic()
             self._prune(now)
@@ -62,7 +73,9 @@ class ReviewJobs:
             if active >= MAX_ACTIVE or len(self._jobs) >= MAX_STORED:
                 return None
             job_id = uuid4().hex
-            job = ReviewJob(JobControl(now + JOB_DEADLINE))
+            control = JobControl(now + JOB_DEADLINE)
+            control.on_progress = partial(self._record_progress, job_id)
+            job = ReviewJob(control, now, pr_number)
             job.future = self._executor.submit(self._run, job_id, job, review)
             self._jobs[job_id] = job
             self._transition(job_id, job, "queued")
@@ -79,6 +92,28 @@ class ReviewJobs:
             if job.error is not None:
                 response["error"] = job.error
             return response
+
+    def monitor_snapshot(self) -> dict:
+        """Build a read-only view without returning the prompt or review result."""
+        with self._lock:
+            now = monotonic()
+            self._prune(now)
+            jobs = []
+            for job_id, job in reversed(self._jobs.items()):
+                self._expire(job_id, job, now)
+                end = job.finished_at if job.finished_at is not None else now
+                jobs.append({
+                    "id": job_id,
+                    "pr": job.pr_number,
+                    "status": job.state,
+                    "elapsed": int(end - job.submitted_at),
+                    "events": list(job.events),
+                })
+            return {
+                "worker_busy": any(job.future and job.future.running() for job in self._jobs.values()),
+                "queued": sum(job.state == "queued" for job in self._jobs.values()),
+                "jobs": jobs,
+            }
 
     def cancel(self, job_id: str) -> str | None:
         with self._lock:
@@ -133,11 +168,15 @@ class ReviewJobs:
         now = monotonic()
         self._prune(now)
         job = self._jobs.get(job_id)
-        if job is not None and job.state in ("queued", "running") and now >= job.control.deadline:
+        if job is not None:
+            self._expire(job_id, job, now)
+        return job
+
+    def _expire(self, job_id: str, job: ReviewJob, now: float) -> None:
+        if job.state in ("queued", "running") and now >= job.control.deadline:
             if job.future is not None:
                 job.future.cancel()
             self._transition(job_id, job, "timed_out")
-        return job
 
     def _cancel(self, job_id: str, job: ReviewJob) -> None:
         job.control.cancelled.set()
@@ -149,10 +188,18 @@ class ReviewJobs:
             self._transition(job_id, job, "cancelling")
 
     def _transition(self, job_id: str, job: ReviewJob, state: str) -> None:
+        now = monotonic()
         job.state = state
+        job.events.append({"kind": state, "at": round(now - job.submitted_at, 1)})
         if state not in ("queued", "running", "cancelling"):
-            job.finished_at = monotonic()
+            job.finished_at = now
         LOGGER.info("%s", json.dumps({"event": "cobra.review_job", "job_id": job_id, "status": state}))
+
+    def _record_progress(self, job_id: str, event: dict) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None and job.state == "running":
+                job.events.append({**event, "at": round(monotonic() - job.submitted_at, 1)})
 
     def _prune(self, now: float) -> None:
         expired = [

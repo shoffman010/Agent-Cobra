@@ -26,6 +26,7 @@ class PreparedReview:
     messages: list[dict[str, str]]
     tools: ReviewTools | None = None
     structured: bool = False
+    pr_number: int | None = None
     changed_files: set[str] = field(default_factory=set)
     line_references: LineReferenceMap = field(default_factory=dict)
 
@@ -61,7 +62,8 @@ def prepare_review(payload: object, allowed_repo: str) -> PreparedReview:
                 payload, diff, dependencies,
             )
             return PreparedReview(
-                messages, tools=tools, structured=True, changed_files=changed_files,
+                messages, tools=tools, structured=True, pr_number=payload["pr_number"],
+                changed_files=changed_files,
                 line_references=line_references,
             )
     except ValueError as error:

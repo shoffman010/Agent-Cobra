@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from ollama import Client, Message
 
 from .jobs import JobControl
-from .tools import TOOL_SCHEMAS, ReviewTools, ToolError
+from .tools import TOOL_NAMES, TOOL_SCHEMAS, ReviewTools, ToolError
 from .validation import parse_review_envelope
 
 AGENT_INSTRUCTIONS = """
@@ -91,6 +91,8 @@ def run_agent_review(
     def _final_answer() -> Message:
         """One last call: no tools offered, and the required output format enforced."""
         checkpoint()
+        if control is not None:
+            control.progress("format")
         report("asking the model for the final answer (no more tools)")
         final = client.chat(
             model=model, messages=history, options=options, format=output_schema
@@ -110,6 +112,8 @@ def run_agent_review(
             report("tool call budget used up")
             break
 
+        if control is not None:
+            control.progress("round", round=round_number)
         report(f"round {round_number}: asking the model")
         # No `format` here: with a JSON schema forced, some models answer straight away
         # in JSON and never call a tool. The format is applied in the final call instead.
@@ -163,6 +167,10 @@ def run_agent_review(
                 "status": status,
                 "result_chars": len(result),
             })
+            if control is not None:
+                control.progress(
+                    "tool", tool=name if name in TOOL_NAMES else "unknown_tool", outcome=status,
+                )
             report(f"round {round_number}: {name} {described} -> {status}, {len(result)} chars")
 
     # A limit was reached: one last call without tools, so the model must answer.

@@ -57,6 +57,7 @@ def run_agent_review(
     limits: AgentLimits = AgentLimits(),
     clock: Callable[[], float] = time.monotonic,
     on_step: Callable[[str], None] | None = None,
+    on_incomplete: Callable[[], None] | None = None,
     control: JobControl | None = None,
 ) -> tuple[Message, list[dict]]:
     """Run the agent loop. Returns the final answer and a trace of every tool call.
@@ -76,6 +77,14 @@ def run_agent_review(
         if on_step is not None:
             on_step(text)
 
+    def model_answer(**kwargs) -> Message:
+        response = client.chat(model=model, messages=history, options=options, **kwargs)
+        if on_incomplete is not None and (
+            getattr(response, "done_reason", None) == "length" or clock() >= deadline
+        ):
+            on_incomplete()
+        return response.message
+
     history: list[Message | dict[str, str]] = with_agent_instructions(messages)
     trace: list[dict] = []
     calls_used = 0
@@ -94,9 +103,7 @@ def run_agent_review(
         if control is not None:
             control.progress("format")
         report("asking the model for the final answer (no more tools)")
-        final = client.chat(
-            model=model, messages=history, options=options, format=output_schema
-        ).message
+        final = model_answer(format=output_schema)
         checkpoint()
         if final.tool_calls:
             raise ValueError("Review requested a tool after tool use ended")
@@ -117,12 +124,7 @@ def run_agent_review(
         report(f"round {round_number}: asking the model")
         # No `format` here: with a JSON schema forced, some models answer straight away
         # in JSON and never call a tool. The format is applied in the final call instead.
-        answer = client.chat(
-            model=model,
-            messages=history,
-            tools=TOOL_SCHEMAS,
-            options=options,
-        ).message
+        answer = model_answer(tools=TOOL_SCHEMAS)
         checkpoint()
         if not answer.tool_calls:
             # The model decided it has enough evidence.
@@ -157,6 +159,8 @@ def run_agent_review(
                     result, status = tools.run(name, arguments), "ok"
                 except ToolError as error:
                     result, status = f"Tool request rejected: {error}", "rejected"
+            if on_incomplete is not None and result.endswith("\n[Result truncated]"):
+                on_incomplete()
             history.append(Message(role="tool", tool_name=name, content=result))
             described = _describe(arguments if isinstance(arguments, Mapping) else str(arguments))
             trace.append({
@@ -174,6 +178,8 @@ def run_agent_review(
             report(f"round {round_number}: {name} {described} -> {status}, {len(result)} chars")
 
     # A limit was reached: one last call without tools, so the model must answer.
+    if on_incomplete is not None:
+        on_incomplete()
     history.append({"role": "user", "content": FINAL_ANSWER_PROMPT})
     return _final_answer(), trace
 

@@ -31,6 +31,8 @@ def parse_review(
     content: str,
     changed_files: set[str],
     line_references: Mapping[tuple[str, str], tuple[int, str]],
+    *,
+    report_completeness: bool = False,
 ) -> dict | None:
     """Parse LLM JSON, drop invalid inline findings, and normalize valid ones.
 
@@ -69,11 +71,14 @@ def parse_review(
         seen_coordinates.add(coordinate)
         valid_findings.append(normalized)
 
-    return {
+    response = {
         "review": review_text,
         "inline_findings": valid_findings,
         "merge_recommendation": merge_recommendation,
     }
+    if report_completeness:
+        response["policy_review_complete"] = len(valid_findings) == len(findings)
+    return response
 
 
 def parse_review_envelope(content: str) -> tuple[str, list, str] | None:

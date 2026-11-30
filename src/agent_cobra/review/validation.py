@@ -7,7 +7,6 @@ import logging
 import re
 from collections.abc import Mapping
 
-from .diff_parser import LineReferenceMap
 from .schema import BASE_FINDING_PROPERTIES
 
 logger = logging.getLogger(__name__)

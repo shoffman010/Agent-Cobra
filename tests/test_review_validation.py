@@ -101,6 +101,43 @@ class ParseReviewTests(unittest.TestCase):
 
         self.assertEqual(result["merge_recommendation"], "approve")
 
+    def recommend(self, findings, recommendation):
+        content = json.dumps(
+            {
+                "review": "Review.",
+                "inline_findings": findings,
+                "merge_recommendation": recommendation,
+            }
+        )
+        return parse_review(content, self.changed_files, self.line_references)
+
+    def test_skipped_finding_turns_approve_into_human_review(self):
+        # A critical finding with a line reference that is not in the diff.
+        lost = self.finding(severity="critical", line_ref="R99")
+
+        result = self.recommend([lost], "approve")
+
+        self.assertEqual(result["inline_findings"], [])
+        self.assertEqual(result["merge_recommendation"], "needs_human_review")
+
+    def test_duplicate_finding_turns_approve_into_human_review(self):
+        findings = [self.finding(severity="low"), self.finding(severity="critical")]
+
+        result = self.recommend(findings, "approve")
+
+        self.assertEqual(len(result["inline_findings"]), 1)
+        self.assertEqual(result["merge_recommendation"], "needs_human_review")
+
+    def test_skipped_finding_keeps_request_changes(self):
+        result = self.recommend([self.finding(line_ref="R99")], "request_changes")
+
+        self.assertEqual(result["merge_recommendation"], "request_changes")
+
+    def test_valid_findings_keep_approve(self):
+        result = self.recommend([self.finding(severity="low")], "approve")
+
+        self.assertEqual(result["merge_recommendation"], "approve")
+
     def test_invalid_merge_recommendation_falls_back_to_human_review(self):
         for value in ("APPROVE", "merge", ["approve"], None, True):
             with self.subTest(value=value):

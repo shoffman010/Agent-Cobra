@@ -192,7 +192,81 @@ def test_added_line_that_looks_like_a_header_does_not_block():
 
 
 def test_changed_file_missing_from_snapshot_blocks():
-    assert failed(decide(snap=snapshot(["src/other.py"]))) == {"context"}
+    assert failed(decide(snap=snapshot(["src/other.py"]))) == {"snapshot"}
+
+
+def test_snapshot_check_does_not_claim_the_file_was_read():
+    detail = {c["name"]: c["detail"] for c in decide()["checks"]}["snapshot"]
+    assert "available to Cobra's tools" in detail
+    assert "read" not in detail
+
+
+def read(path, start, end, status="ok"):
+    return {"tool": "read_file", "status": status, "path": path, "lines": [start, end]}
+
+
+FOUR_LINES = {"files": {"src/app.py": "a\nb\nc\nd\n"}}
+
+
+@pytest.mark.parametrize(
+    ("trace", "context"),
+    [
+        (None, "diff; file lines unknown"),
+        ("not a list", "diff; file lines unknown"),
+        ([1], "diff; file lines unknown"),
+        ([], "diff only"),
+        ([{"tool": "grep", "status": "ok"}], "diff only"),
+        ([read("src/app.py", 1, 4, status="rejected")], "diff only"),
+        ([read("src/app.py", 1, 2)], "diff + 2/4 lines"),
+        ([read("src/app.py", 1, 2), read("src/app.py", 2, 3)], "diff + 3/4 lines"),
+        ([read("src/app.py", 3, 4), read("src/app.py", 1, 2)], "diff + full file"),
+        ([read("src/app.py", 1, 200)], "diff + full file"),
+        # A read that returned no line in full adds nothing.
+        ([{"tool": "read_file", "status": "ok", "path": "src/app.py", "lines": None}], "diff only"),
+        # Malformed or old-server entries make coverage unknown, not "diff only".
+        ([read("src/app.py", 0, 4)], "diff; file lines unknown"),
+        ([read("src/app.py", True, 4)], "diff; file lines unknown"),
+        ([read("src/app.py", 3, 2)], "diff; file lines unknown"),
+        ([{"tool": "read_file", "status": "ok", "path": "src/app.py", "lines": [1]}],
+         "diff; file lines unknown"),
+        ([{"tool": "read_file", "status": "ok", "path": "src/app.py"}], "diff; file lines unknown"),
+        ([{"tool": "read_file", "status": "ok", "lines": [1, 4]}], "diff; file lines unknown"),
+        ({"tool": "read_file"}, "diff; file lines unknown"),
+    ],
+)
+def test_coverage_reports_context_from_the_trace(trace, context):
+    decision = decide(snap=FOUR_LINES, agent_trace=trace)
+
+    assert decision["coverage"] == [
+        {"path": "src/app.py", "snapshot": "yes", "context": context, "review": "not verifiable"}
+    ]
+    # Coverage is informational and never changes the decision.
+    assert decision["eligible"] is True
+
+
+def test_overlapping_reads_are_counted_once():
+    text = "".join(f"{n}\n" for n in range(1, 201))
+    snap = {"files": {"src/app.py": text}}
+    trace = [read("src/app.py", 1, 100), read("src/app.py", 80, 200)]
+
+    assert gate.covered_lines([(1, 100), (80, 200)], 200) == 200
+    assert gate.covered_lines([(1, 100), (20, 50), (150, 160)], 200) == 111
+    assert decide(snap=snap, agent_trace=trace)["coverage"][0]["context"] == "diff + full file"
+
+
+def test_coverage_for_a_file_missing_from_the_snapshot():
+    decision = decide(snap=snapshot(["src/other.py"]), agent_trace=[])
+    assert decision["coverage"][0]["snapshot"] == "no"
+    assert decision["coverage"][0]["context"] == "diff only"
+
+
+def test_summary_escapes_paths_in_the_coverage_table():
+    pr = pr_data(files=[{"path": "src/a|b`<x>.py"}])
+    decision = decide(pr=pr, snap={"files": {}}, agent_trace=[])
+    summary = gate.summary_markdown(decision)
+
+    assert "| `src/a b  x .py` | no | diff only | not verifiable |" in summary
+    assert "does not prove" in summary
 
 
 def test_invalid_top_level_inputs_raise():
@@ -204,13 +278,18 @@ def test_invalid_top_level_inputs_raise():
         decide(diff="  ")
 
 
-def run_cli(tmp_path, cobra_text, current=HEAD):
+def run_cli(tmp_path, cobra_text, current=HEAD, trace_text=None):
     files = {
         "cobra.json": cobra_text,
         "pr.json": json.dumps(pr_data()),
         "pr.diff": RENAME_DIFF,
         "snapshot.json": json.dumps(snapshot()),
     }
+    extra = []
+    if trace_text is not None:
+        if trace_text != "missing":  # "missing": pass the option, but write no file
+            files["trace.json"] = trace_text
+        extra = ["--agent-trace", str(tmp_path / "trace.json")]
     for name, text in files.items():
         (tmp_path / name).write_text(text, encoding="utf-8")
     result = subprocess.run(
@@ -224,6 +303,7 @@ def run_cli(tmp_path, cobra_text, current=HEAD):
             "--output", str(tmp_path / "decision.json"),
             "--github-output", str(tmp_path / "github-output"),
             "--summary", str(tmp_path / "summary.md"),
+            *extra,
         ],
         capture_output=True, text=True, check=True,
     )
@@ -244,3 +324,22 @@ def test_cli_fails_closed_on_unreadable_input(tmp_path):
     assert outputs == "eligible=false\n"
     assert "input error" in result.stderr
     assert json.loads((tmp_path / "decision.json").read_text())["eligible"] is False
+
+
+def test_cli_reports_coverage_from_the_agent_trace(tmp_path):
+    trace = json.dumps([read("src/app.py", 1, 1)])
+    result, outputs = run_cli(tmp_path, json.dumps(response()), trace_text=trace)
+
+    assert outputs == f"eligible=true\nhead_sha={HEAD}\n"
+    decision = json.loads((tmp_path / "decision.json").read_text())
+    assert decision["coverage"][0]["context"] == "diff + full file"
+    assert "### Coverage (informational)" in (tmp_path / "summary.md").read_text()
+
+
+@pytest.mark.parametrize("trace_text", ["null", "not json", '{"a": 1}', "[1]", "", "missing"])
+def test_cli_unusable_trace_only_makes_coverage_unknown(tmp_path, trace_text):
+    _, outputs = run_cli(tmp_path, json.dumps(response()), trace_text=trace_text)
+
+    assert outputs == f"eligible=true\nhead_sha={HEAD}\n"
+    decision = json.loads((tmp_path / "decision.json").read_text())
+    assert decision["coverage"][0]["context"] == "diff; file lines unknown"

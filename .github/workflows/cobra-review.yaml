@@ -10,9 +10,8 @@ on:
         required: true
         type: string
 
-permissions:
-  pull-requests: write
-  contents: read
+# Each job declares the permissions it needs.
+permissions: {}
 
 jobs:
   review:
@@ -20,8 +19,14 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      pull-requests: write
+      contents: read
     env:
       PR: ${{ github.event.pull_request.number || inputs.pr }}
+    outputs:
+      eligible: ${{ steps.gate.outputs.eligible }}
+      head_sha: ${{ steps.gate.outputs.head_sha }}
 
     steps:
       - name: Fetch PR data
@@ -34,7 +39,7 @@ jobs:
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
 
           gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
-            --json number,title,body,baseRefOid,headRefOid,files \
+            --json number,title,body,baseRefOid,headRefOid,files,isDraft,labels,additions,deletions \
             > "$RUNNER_TEMP/pr.json"
 
           gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" \
@@ -117,7 +122,8 @@ jobs:
           # Check the backend response before passing it to the preparation script.
           jq -e '
             (.review | type == "string" and length > 0 and length <= 5000) and
-            (.inline_findings | type == "array" and length <= 20)
+            (.inline_findings | type == "array" and length <= 20) and
+            ((keys - ["review", "inline_findings", "merge_recommendation"]) | length == 0)
           ' "$RUNNER_TEMP/cobra-response.json" > /dev/null
 
       - name: Prepare GitHub review payload
@@ -183,3 +189,90 @@ jobs:
             --input "$RUNNER_TEMP/github-review.json" \
             "/repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
             > "$RUNNER_TEMP/github-review-response.json"
+
+      # The model's merge_recommendation is advisory. This trusted script makes the
+      # decision from conditions it can verify, and never receives a token.
+      - name: Evaluate auto-merge gate
+        id: gate
+        if: vars.COBRA_AUTO_MERGE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+
+          CURRENT_HEAD_SHA="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq '.headRefOid')"
+          env -u GH_TOKEN python3 -I scripts/auto_merge_gate.py \
+            --cobra-response "$RUNNER_TEMP/cobra-response.json" \
+            --pr-metadata "$RUNNER_TEMP/pr.json" \
+            --diff "$RUNNER_TEMP/pr.diff" \
+            --snapshot "$RUNNER_TEMP/snapshot.json" \
+            --current-head-sha "$CURRENT_HEAD_SHA" \
+            --output "$RUNNER_TEMP/auto-merge-decision.json" \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+  # Make both "review" and "merge-gate" required checks. A new push then cannot
+  # merge until this job has decided again for the new head commit.
+  merge-gate:
+    needs: review
+    if: >-
+      always() && vars.COBRA_AUTO_MERGE == 'true' &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      PR: ${{ github.event.pull_request.number || inputs.pr }}
+      REVIEW_RESULT: ${{ needs.review.result }}
+      ELIGIBLE: ${{ needs.review.outputs.eligible }}
+      HEAD_SHA: ${{ needs.review.outputs.head_sha }}
+    steps:
+      - name: Enable or withdraw auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+
+          STATE="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid,autoMergeRequest)"
+          CURRENT_HEAD_SHA="$(jq -r '.headRefOid' <<< "$STATE")"
+          AUTO_MERGE_ENABLED="$(jq -r '.autoMergeRequest != null' <<< "$STATE")"
+
+          REASON=""
+          if [[ "$REVIEW_RESULT" != success ]]; then
+            REASON="The Cobra review job did not succeed."
+          elif [[ "$ELIGIBLE" != true ]]; then
+            REASON="The auto-merge gate did not pass."
+          elif [[ ! "$HEAD_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            REASON="The analyzed head SHA is invalid."
+          elif [[ "$CURRENT_HEAD_SHA" != "$HEAD_SHA" ]]; then
+            REASON="The PR changed after Cobra analyzed it."
+          fi
+
+          if [[ -z "$REASON" ]]; then
+            # GitHub merges only after required checks and branch protection pass,
+            # and only if the head is still the analyzed commit. Never use --admin.
+            gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" \
+              --auto --squash --match-head-commit "$HEAD_SHA"
+            {
+              echo "## Auto-merge"
+              echo "Enabled squash auto-merge for commit \`$HEAD_SHA\`."
+              echo "GitHub merges after required checks and branch protection pass."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Never let an earlier decision carry over to a commit Cobra has not approved.
+          if [[ "$AUTO_MERGE_ENABLED" == true ]]; then
+            gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --disable-auto
+            REASON="$REASON Auto-merge was disabled."
+          fi
+          {
+            echo "## Auto-merge"
+            echo "Not enabled. $REASON A human must merge this PR."
+          } >> "$GITHUB_STEP_SUMMARY"

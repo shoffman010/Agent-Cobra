@@ -348,7 +348,11 @@ def test_api_without_snapshot_works_as_before(llm, post_json):
     status, body = post_json("/review", TOKEN, github_review_payload())
 
     assert status == 200, body
-    assert json.loads(body) == {"review": "Fine.", "inline_findings": []}
+    assert json.loads(body) == {
+        "review": "Fine.",
+        "inline_findings": [],
+        "merge_recommendation": "needs_human_review",
+    }
     assert "tools" not in llm.chat.call_args.kwargs
 
 

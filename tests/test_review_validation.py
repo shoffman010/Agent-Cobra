@@ -85,8 +85,32 @@ class ParseReviewTests(unittest.TestCase):
     def test_review_without_findings_is_accepted(self):
         self.assertEqual(
             self.parse([]),
-            {"review": "The PR contains a logic regression.", "inline_findings": []},
+            {
+                "review": "The PR contains a logic regression.",
+                "inline_findings": [],
+                "merge_recommendation": "needs_human_review",
+            },
         )
+
+    def test_valid_merge_recommendation_is_preserved(self):
+        content = json.dumps(
+            {"review": "Rename only.", "inline_findings": [], "merge_recommendation": "approve"}
+        )
+
+        result = parse_review(content, self.changed_files, self.line_references)
+
+        self.assertEqual(result["merge_recommendation"], "approve")
+
+    def test_invalid_merge_recommendation_falls_back_to_human_review(self):
+        for value in ("APPROVE", "merge", ["approve"], None, True):
+            with self.subTest(value=value):
+                content = json.dumps(
+                    {"review": "Review.", "inline_findings": [], "merge_recommendation": value}
+                )
+
+                result = parse_review(content, self.changed_files, self.line_references)
+
+                self.assertEqual(result["merge_recommendation"], "needs_human_review")
 
     def test_invalid_json_is_rejected(self):
         self.assertIsNone(parse_review("not json", self.changed_files, self.line_references))

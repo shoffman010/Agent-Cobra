@@ -209,6 +209,26 @@ class BuildGitHubReviewPayloadTests(unittest.TestCase):
         self.assertEqual(payload["comments"], [])
         self.assertEqual(warnings, [])
 
+    def test_accepts_merge_recommendation_and_still_posts_comment(self):
+        cobra = {
+            "review": "Rename only.",
+            "inline_findings": [],
+            "merge_recommendation": "approve",
+        }
+
+        payload, _ = build_github_review_payload(cobra, valid_pr_data(), NEW_FILE_DIFF)
+
+        self.assertEqual(payload["event"], "COMMENT")
+        self.assertNotIn("merge_recommendation", payload)
+
+    def test_rejects_unknown_top_level_key(self):
+        with self.assertRaises(ReviewPreparationError):
+            build_github_review_payload(
+                {"review": "Review text", "inline_findings": [], "event": "APPROVE"},
+                valid_pr_data(),
+                NEW_FILE_DIFF,
+            )
+
     def test_rejects_malformed_top_level_response(self):
         with self.assertRaises(ReviewPreparationError):
             build_github_review_payload(

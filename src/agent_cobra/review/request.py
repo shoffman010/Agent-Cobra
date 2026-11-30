@@ -9,7 +9,8 @@ from .tools import ReviewTools, parse_snapshot, snapshot_omitted
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "code_review.md"
 REVIEW_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8")
-MAX_REVIEW_DIFF_CHARS = 64_000
+from ..review_limits import MAX_REVIEW_DIFF_CHARS as MAX_REVIEW_DIFF_CHARS
+
 MAX_DEPENDENCIES_CHARS = 40_000
 
 

@@ -6,6 +6,8 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
+from runpy import run_path
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
@@ -24,6 +26,8 @@ def main() -> None:
     actions.add_argument("--kill", metavar="JOB_ID", nargs="?", const="",
                          help="Cancel a local job, or pause all reviews if no ID is supplied.")
     actions.add_argument("--resume", action="store_true", help="Resume local review submissions.")
+    actions.add_argument("--hold-oversized-diff", action="store_true",
+                         help="Return a human-review hold for diffs over the Cobra limit.")
     args = parser.parse_args()
     base_url = os.getenv("COBRA_URL", "").strip() or LOCAL_API
     token = os.getenv("COBRA_TOKEN", "").strip()
@@ -35,13 +39,34 @@ def main() -> None:
         elif args.kill == "" or args.resume:
             result = control_local_reviews(token, resume=args.resume)
         else:
-            result = request_review(
-                base_url, token, json.load(sys.stdin),
-                on_submit=lambda job_id: print(f"Cobra job ID: {job_id}", file=sys.stderr, flush=True),
-            )
+            payload = json.load(sys.stdin)
+            result = oversized_diff_hold(payload) if args.hold_oversized_diff else None
+            if result is None:
+                result = request_review(
+                    base_url, token, payload,
+                    on_submit=lambda job_id: print(f"Cobra job ID: {job_id}", file=sys.stderr, flush=True),
+                )
     except ValueError as error:
         raise SystemExit(str(error)) from None
     print(json.dumps(result, ensure_ascii=False))
+
+
+def oversized_diff_hold(payload: object) -> dict | None:
+    # Actions runs this script with -I and reads the limit from the trusted checkout.
+    policy = Path(__file__).resolve().parents[1] / "src/agent_cobra/review_limits.py"
+    limit = run_path(str(policy))["MAX_REVIEW_DIFF_CHARS"]
+    diff = payload.get("diff") if isinstance(payload, dict) else None
+    if not isinstance(diff, str) or len(diff) <= limit:
+        return None
+    return {
+        "review": (
+            f"Human review required. Cobra skipped the automated review because the diff has "
+            f"{len(diff):,} characters and the limit is {limit:,}. "
+            "Review the full change manually or split it into smaller pull requests."
+        ),
+        "inline_findings": [],
+        "policy_review_complete": False,
+    }
 
 
 def request_review(base_url: str, token: str, payload: dict, *, on_submit=None) -> dict:

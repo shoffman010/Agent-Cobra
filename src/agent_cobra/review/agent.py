@@ -159,14 +159,20 @@ def run_agent_review(
                     result, status = f"Tool request rejected: {error}", "rejected"
             history.append(Message(role="tool", tool_name=name, content=result))
             described = _describe(arguments if isinstance(arguments, Mapping) else str(arguments))
-            trace.append({
+            entry = {
                 "round": round_number,
                 "tool": name,
                 "arguments": described,
                 "ok": status == "ok",
                 "status": status,
                 "result_chars": len(result),
-            })
+            }
+            if status == "ok" and name == "read_file" and tools.last_read is not None:
+                # The lines the model actually received, for the gate's coverage report.
+                read_path, span = tools.last_read
+                entry["path"] = read_path
+                entry["lines"] = list(span) if span is not None else None
+            trace.append(entry)
             if control is not None:
                 control.progress(
                     "tool", tool=name if name in TOOL_NAMES else "unknown_tool", outcome=status,

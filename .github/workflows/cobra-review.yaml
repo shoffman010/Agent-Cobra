@@ -208,6 +208,7 @@ jobs:
             --pr-metadata "$RUNNER_TEMP/pr.json" \
             --diff "$RUNNER_TEMP/pr.diff" \
             --snapshot "$RUNNER_TEMP/snapshot.json" \
+            --agent-trace "$RUNNER_TEMP/agent-trace.json" \
             --current-head-sha "$CURRENT_HEAD_SHA" \
             --output "$RUNNER_TEMP/auto-merge-decision.json" \
             --github-output "$GITHUB_OUTPUT" \

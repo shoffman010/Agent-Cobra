@@ -30,9 +30,13 @@ class ReviewTools:
     diff: str = ""
     omitted: int = 0  # repository files left out of the snapshot because of size limits
     _trees: dict[str, ast.Module | None] = field(default_factory=dict, repr=False)
+    # Set by a successful read_file: (path, (first, last)) for the lines returned in
+    # full, or (path, None) when no line was returned in full. Cleared on every run().
+    last_read: tuple[str, tuple[int, int] | None] | None = field(default=None, init=False)
 
     def run(self, name: str, arguments: object) -> str:
         """Run one tool call. Raises ToolError for requests the model got wrong."""
+        self.last_read = None
         result = self._run(name, arguments)
         if self.omitted and name in SEARCH_TOOLS:
             # Searches can miss matches in left-out files: say so, and keep room for
@@ -76,10 +80,34 @@ class ReviewTools:
         end = min(end, start + MAX_READ_LINES - 1)
         lines = self.files[path].splitlines()
         if start > len(lines):
+            self.last_read = (path, None)
             return f"{path} has only {len(lines)} lines."
-        chosen = lines[start - 1 : end]
-        body = "\n".join(f"{number}: {text}" for number, text in enumerate(chosen, start))
-        return f"{path} lines {start}-{start + len(chosen) - 1} of {len(lines)}:\n{body}"
+        # Keep whole lines only, so the header names exactly the lines returned and
+        # the result never needs to be cut by _cap.
+        budget = MAX_RESULT_CHARS - len(f"{path} lines {start}-{end} of {len(lines)}:\n")
+        numbered: list[str] = []
+        used = 0
+        for number, text in enumerate(lines[start - 1 : end], start):
+            entry = f"{number}: {text}"
+            used += len(entry) + (1 if numbered else 0)
+            if used > budget:
+                break
+            numbered.append(entry)
+        if not numbered:
+            # The first line alone is longer than the limit. Return its beginning and
+            # say so: the header must not claim the line, and it does not count as read.
+            header = (
+                f"{path} line {start} of {len(lines)} is too long; "
+                "only its beginning is shown:\n"
+            )
+            marker = " [line truncated]"
+            cut = f"{start}: {lines[start - 1]}"[: MAX_RESULT_CHARS - len(header) - len(marker)]
+            self.last_read = (path, None)
+            return header + cut + marker
+        last = start + len(numbered) - 1
+        self.last_read = (path, (start, last))
+        body = "\n".join(numbered)
+        return f"{path} lines {start}-{last} of {len(lines)}:\n{body}"
 
     def _grep(self, arguments: Mapping) -> str:
         text = _string(arguments, "text", required=True, limit=200)

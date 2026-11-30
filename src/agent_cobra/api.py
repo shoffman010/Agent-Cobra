@@ -29,19 +29,11 @@ from .review.jobs import (
 )
 from .review.request import (
     MAX_DEPENDENCIES_CHARS as MAX_DEPENDENCIES_CHARS,
-)
-from .review.request import (
     MAX_REVIEW_DIFF_CHARS as MAX_REVIEW_DIFF_CHARS,
-)
-from .review.request import (
     REVIEW_SYSTEM_PROMPT as REVIEW_SYSTEM_PROMPT,
-)
-from .review.request import (
     PreparedReview,
     RequestError,
     prepare_review,
-)
-from .review.request import (
     structured_review_prompt as structured_review_prompt,
 )
 from .review.runner import reply_text, run_prepared_review

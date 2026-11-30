@@ -290,8 +290,94 @@ def test_build_snapshot_reads_text_files_from_a_commit(tmp_path):
     )
 
     assert json.loads(result.stdout) == {
-        "files": {"README.md": "# Demo\n", "src/app.py": "print('hi')\n"}
+        "files": {"README.md": "# Demo\n", "src/app.py": "print('hi')\n"},
+        "omitted": 0,
     }
+
+
+def _repo(tmp_path, files: dict[str, str]):
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args], check=True, capture_output=True, text=True
+        ).stdout
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    git("config", "commit.gpgsign", "false")
+    git("config", "core.hooksPath", "/dev/null")
+    for path, text in files.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    return git
+
+
+def _snapshot(tmp_path, *args):
+    result = subprocess.run(
+        [sys.executable, "-I", str(SNAPSHOT_SCRIPT), *args],
+        cwd=tmp_path, capture_output=True, text=True, check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def test_build_snapshot_puts_changed_files_first_when_the_repo_is_too_big(tmp_path):
+    # Three 40-character files; the limit fits only two. "a.py" and "b.py" come first
+    # alphabetically, but the PR changes "z.py", so it must be kept.
+    git = _repo(tmp_path, {"a.py": "a" * 39 + "\n", "b.py": "b" * 39 + "\n", "z.py": "z" * 39 + "\n"})
+    (tmp_path / "z.py").write_text("Z" * 39 + "\n")
+    git("commit", "-qam", "pr")
+
+    snapshot = _snapshot(tmp_path, "HEAD", "--base", "HEAD~1", "--max-total-chars", "80")
+
+    assert list(snapshot["files"]) == ["z.py", "a.py"]
+    assert snapshot["omitted"] == 1
+
+
+def test_build_snapshot_without_base_keeps_path_order(tmp_path):
+    _repo(tmp_path, {"a.py": "a" * 39 + "\n", "b.py": "b" * 39 + "\n", "z.py": "z" * 39 + "\n"})
+    snapshot = _snapshot(tmp_path, "HEAD", "--max-total-chars", "80")
+    assert list(snapshot["files"]) == ["a.py", "b.py"]
+    assert snapshot["omitted"] == 1
+
+
+def test_build_snapshot_counts_files_that_are_too_big(tmp_path):
+    _repo(tmp_path, {"small.py": "x = 1\n", "huge.py": "#" * 200 + "\n"})
+    snapshot = _snapshot(tmp_path, "HEAD", "--max-file-bytes", "100")
+    assert list(snapshot["files"]) == ["small.py"]
+    assert snapshot["omitted"] == 1
+
+
+def test_build_snapshot_skips_a_big_file_but_keeps_smaller_ones_after_it(tmp_path):
+    _repo(tmp_path, {"a.py": "a" * 70 + "\n", "b.py": "b" * 70 + "\n", "c.py": "c\n"})
+    snapshot = _snapshot(tmp_path, "HEAD", "--max-total-chars", "80")
+    assert list(snapshot["files"]) == ["a.py", "c.py"]  # b.py didn't fit, c.py still did
+    assert snapshot["omitted"] == 1
+
+
+def test_api_passes_the_omitted_count_to_the_tools(llm, post_json, capsys):
+    llm.chat.side_effect = [
+        asks(call("read_file", {"path": "src/elsewhere.py"})),
+        says(json.dumps({"review": "Fine.", "inline_findings": []})),
+    ]
+
+    status, _ = post_json(
+        "/review", TOKEN, github_review_payload(snapshot={"files": FILES, "omitted": 7})
+    )
+
+    assert status == 200
+    assert "(7 left out: snapshot incomplete)" in capsys.readouterr().out
+    note = tool_messages(llm.chat.call_args_list[1])[-1].content
+    assert "do not assume it is missing" in note
+
+
+def test_api_rejects_an_invalid_omitted_count(llm, post_json):
+    status, _ = post_json(
+        "/review", TOKEN, github_review_payload(snapshot={"files": FILES, "omitted": -1})
+    )
+    assert status == 400
+    llm.chat.assert_not_called()
 
 
 # --- live progress log --------------------------------------------------------------

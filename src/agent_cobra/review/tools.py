@@ -94,6 +94,8 @@ TOOL_SCHEMAS = [
     ),
 ]
 TOOL_NAMES = {schema["function"]["name"] for schema in TOOL_SCHEMAS}
+# Tools whose answer depends on seeing every file; they warn when the snapshot is incomplete.
+SEARCH_TOOLS = {"list_files", "grep", "find_callers", "get_definition", "find_tests"}
 
 
 def _test_functions(tree: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
@@ -136,6 +138,14 @@ def parse_snapshot(value: object) -> dict[str, str]:
     return dict(files)
 
 
+def snapshot_omitted(value: object) -> int:
+    """How many repository files the snapshot left out (0 when not reported)."""
+    omitted = value.get("omitted", 0) if isinstance(value, dict) else 0
+    if isinstance(omitted, bool) or not isinstance(omitted, int) or not 0 <= omitted <= 1_000_000:
+        raise ValueError("Invalid snapshot omitted count")
+    return omitted
+
+
 def _safe_path(path: str) -> bool:
     parts = path.split("/")
     return (
@@ -147,10 +157,10 @@ def _safe_path(path: str) -> bool:
     )
 
 
-def _cap(text: str) -> str:
-    if len(text) <= MAX_RESULT_CHARS:
+def _cap(text: str, limit: int = MAX_RESULT_CHARS) -> str:
+    if len(text) <= limit:
         return text
-    return text[:MAX_RESULT_CHARS] + "\n[Result truncated]"
+    return text[:limit] + "\n[Result truncated]"
 
 
 def _string(arguments: Mapping, key: str, *, required: bool, limit: int) -> str | None:
@@ -184,12 +194,28 @@ def _symbol(arguments: Mapping) -> str:
 class ReviewTools:
     files: dict[str, str]
     diff: str = ""
+    omitted: int = 0  # repository files left out of the snapshot because of size limits
     _trees: dict[str, ast.Module | None] = field(default_factory=dict, repr=False)
 
     # --- dispatcher ---------------------------------------------------------
 
     def run(self, name: str, arguments: object) -> str:
         """Run one tool call. Raises ToolError for requests the model got wrong."""
+        result = self._run(name, arguments)
+        if self.omitted and name in SEARCH_TOOLS:
+            # Searches can miss matches in left-out files: say so, and keep room for
+            # the note so the size cap never cuts it off.
+            note = f"\n[{self.incomplete_note()} Results may be missing.]"
+            return _cap(result, MAX_RESULT_CHARS - len(note)) + note
+        return result
+
+    def incomplete_note(self) -> str:
+        return (
+            f"The snapshot is incomplete: {self.omitted} repository file(s) were left out "
+            "because of size limits."
+        )
+
+    def _run(self, name: str, arguments: object) -> str:
         if name not in TOOL_NAMES:
             raise ToolError(f"Unknown tool '{name}'. Available: {', '.join(sorted(TOOL_NAMES))}.")
         if not isinstance(arguments, Mapping):
@@ -335,6 +361,11 @@ class ReviewTools:
     def _existing_path(self, arguments: Mapping) -> str:
         path = _string(arguments, "path", required=True, limit=500)
         if path not in self.files:
+            if self.omitted:
+                raise ToolError(
+                    f"'{path}' is not in the snapshot. {self.incomplete_note()} "
+                    "The file may exist but be too large to include; do not assume it is missing."
+                )
             raise ToolError(f"'{path}' is not in the snapshot. Use list_files to see paths.")
         return path
 

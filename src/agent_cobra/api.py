@@ -11,7 +11,7 @@ from ollama import Client, Message, ResponseError
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
 from .review.agent import run_agent_review
 from .review.schema import BASE_FINDING_PROPERTIES, SIDES
-from .review.tools import ReviewTools, parse_snapshot
+from .review.tools import ReviewTools, parse_snapshot, snapshot_omitted
 from .review.validation import parse_review
 
 PROMPT_PATH = (
@@ -286,7 +286,10 @@ def main() -> None:
                 dependencies = dependencies[:40_000] if isinstance(dependencies, str) else ""
                 if "snapshot" in payload:  # code snapshot sent: review with the tool agent
                     try:
-                        tools = ReviewTools(parse_snapshot(payload["snapshot"]), diff)
+                        snapshot = payload["snapshot"]
+                        tools = ReviewTools(
+                            parse_snapshot(snapshot), diff, omitted=snapshot_omitted(snapshot)
+                        )
                     except ValueError as error:
                         self.send_error(400, str(error))
                         return

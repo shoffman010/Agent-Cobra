@@ -96,7 +96,8 @@ def run_agent_review(
     seen: dict[str, int] = {}  # tool call -> round it was first made in
     started = clock()
     deadline = started + limits.time_budget
-    report(f"agent started with {len(tools.files)} files in the snapshot")
+    left_out = f" ({tools.omitted} left out: snapshot incomplete)" if tools.omitted else ""
+    report(f"agent started with {len(tools.files)} files in the snapshot{left_out}")
 
     def finished(reason: str) -> None:
         report(f"{reason} after {len(trace)} tool calls, {clock() - started:.1f} s")

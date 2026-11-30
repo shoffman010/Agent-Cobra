@@ -9,6 +9,7 @@ from agent_cobra.review.tools import (
     ReviewTools,
     ToolError,
     parse_snapshot,
+    snapshot_omitted,
 )
 
 FILES = {
@@ -266,3 +267,67 @@ def test_find_tests_by_path_reports_missing_tests(test_tools):
 def test_find_tests_rejects_bad_requests(test_tools, arguments, message):
     with pytest.raises(ToolError, match=message):
         test_tools.run("find_tests", arguments)
+
+
+# --- incomplete snapshot --------------------------------------------------------------
+
+
+@pytest.fixture
+def partial_tools() -> ReviewTools:
+    return ReviewTools(dict(FILES), DIFF, omitted=3)
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("list_files", {}),
+        ("grep", {"text": "load_items"}),
+        ("grep", {"text": "nothing matches this"}),
+        ("find_callers", {"symbol": "load_items"}),
+        ("get_definition", {"symbol": "missing"}),
+        ("find_tests", {"symbol": "load_items"}),
+    ],
+)
+def test_search_tools_warn_when_the_snapshot_is_incomplete(partial_tools, name, arguments):
+    out = partial_tools.run(name, arguments)
+    assert out.endswith(
+        "[The snapshot is incomplete: 3 repository file(s) were left out because of size "
+        "limits. Results may be missing.]"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("read_file", {"path": "src/pkg/items.py"}),
+        ("get_diff", {"path": "src/pkg/items.py"}),
+    ],
+)
+def test_exact_tools_do_not_warn(partial_tools, name, arguments):
+    assert "incomplete" not in partial_tools.run(name, arguments)
+
+
+def test_complete_snapshot_has_no_warning(tools):
+    assert "incomplete" not in tools.run("grep", {"text": "load_items"})
+
+
+def test_missing_file_in_incomplete_snapshot_may_still_exist(partial_tools):
+    with pytest.raises(ToolError, match="may exist but be too large to include"):
+        partial_tools.run("read_file", {"path": "src/pkg/huge.py"})
+
+
+def test_warning_survives_the_size_cap():
+    huge_function = "def f():\n" + "    x = 1\n" * 1_000  # source far above the result cap
+    tools = ReviewTools({"big.py": huge_function}, omitted=1)
+    out = tools.run("get_definition", {"symbol": "f"})
+    assert len(out) <= MAX_RESULT_CHARS + len("\n[Result truncated]")
+    assert "[Result truncated]" in out
+    assert out.endswith("Results may be missing.]")
+
+
+def test_snapshot_omitted_count():
+    assert snapshot_omitted({"files": {}}) == 0
+    assert snapshot_omitted({"files": {}, "omitted": 12}) == 12
+    for bad in (-1, True, "3", 1.5):
+        with pytest.raises(ValueError):
+            snapshot_omitted({"files": {}, "omitted": bad})

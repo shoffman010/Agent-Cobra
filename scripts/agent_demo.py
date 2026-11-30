@@ -25,6 +25,7 @@ from agent_cobra.review import (
     parse_review,
     parse_snapshot,
     run_agent_review,
+    snapshot_omitted,
 )
 
 
@@ -45,7 +46,10 @@ def main() -> None:
         raise SystemExit(f"No changes between {args.base} and {args.head}.")
     files = run("git", "diff", "--name-only", f"{base}...{head}").split()
     dependencies = run(sys.executable, "-I", "scripts/extract_dependencies.py", base, head)
-    snapshot = parse_snapshot(json.loads(run(sys.executable, "-I", "scripts/build_snapshot.py", head)))
+    raw_snapshot = json.loads(
+        run(sys.executable, "-I", "scripts/build_snapshot.py", head, "--base", base)
+    )
+    tools = ReviewTools(parse_snapshot(raw_snapshot), diff, omitted=snapshot_omitted(raw_snapshot))
 
     print(f"Reviewing {args.base}..{args.head}: {len(files)} changed file(s), "
           f"{len(diff)} chars of diff, {len(dependencies)} chars of dependencies")
@@ -65,7 +69,7 @@ def main() -> None:
         print(f"[{time.monotonic() - started:6.1f}s] {text}", flush=True)
 
     answer, _ = run_agent_review(
-        ollama_client(), os.environ["OLLAMA_MODEL"], messages, ReviewTools(snapshot, diff),
+        ollama_client(), os.environ["OLLAMA_MODEL"], messages, tools,
         output_schema=REVIEW_SCHEMA, on_step=show,
     )
 

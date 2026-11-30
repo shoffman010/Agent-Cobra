@@ -60,7 +60,8 @@ jobs:
           python3 -I scripts/extract_dependencies.py "$BASE_SHA" "$HEAD_SHA" \
             > "$RUNNER_TEMP/dependencies.md"
           # The PR's text files, so the review agent's read-only tools can look things up.
-          python3 -I scripts/build_snapshot.py "$HEAD_SHA" \
+          # Files the PR changes go in first, so they are kept even in a large repository.
+          python3 -I scripts/build_snapshot.py "$HEAD_SHA" --base "$BASE_SHA" \
             > "$RUNNER_TEMP/snapshot.json"
 
       - name: Report review input sizes
@@ -74,9 +75,14 @@ jobs:
             printf 'Workflow: `%s`\n\n' "${WORKFLOW_REF#*@}"
             printf 'Diff: %s bytes\n\n' "$(wc -c < "$RUNNER_TEMP/pr.diff" | tr -d '[:space:]')"
             printf 'Dependency context: %s bytes\n\n' "$(wc -c < "$RUNNER_TEMP/dependencies.md" | tr -d '[:space:]')"
-            printf 'Agent snapshot: %s files, %s bytes\n\n' \
+            printf 'Agent snapshot: %s files, %s bytes' \
               "$(jq '.files | length' "$RUNNER_TEMP/snapshot.json")" \
               "$(wc -c < "$RUNNER_TEMP/snapshot.json" | tr -d '[:space:]')"
+            omitted="$(jq '.omitted // 0' "$RUNNER_TEMP/snapshot.json")"
+            if [ "$omitted" -gt 0 ]; then
+              printf ' (⚠️ %s files left out: repository too large for the size limit)' "$omitted"
+            fi
+            printf '\n\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Request Cobra review

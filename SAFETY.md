@@ -4,6 +4,25 @@ Cobra validates tool arguments before dispatch and uses read-only tools against 
 bounded snapshot. Store host credentials in `.env`, which Git ignores. Keep only
 safe defaults in `.env.example`.
 
+## Guardrails at a glance
+
+Every guardrail below is enforced in application code or GitHub configuration, not
+by instructions to the model. Details and tests follow in the sections linked.
+
+| Risk | Guardrail | Section |
+| --- | --- | --- |
+| The agent changes code, runs commands or reaches the network | Seven read-only tools on a snapshot; every call authorized before dispatch; no write, shell or network tool exists | [Tool authorization](#tool-authorization) |
+| A PR runs code with Cobra's secrets | The review workflow reads Git objects only and never checks out or executes the PR; tests run in a separate workflow without secrets | [Evidence and limits](#evidence-and-limits) |
+| Reviewed content steers the model | Trust boundary checked before every model call; untrusted data labelled; escalation to a human | [Prompt injection](#prompt-injection) |
+| A runaway or stuck review | Round, call, context and time budgets; 10-minute deadline; kill switch | [Kill switch](#kill-switch) |
+| An unsafe merge | Model recommendation is advisory; mandatory `cobra-policy` status and optional auto-merge gate decide in code; no `--admin`, pinned to the reviewed commit | [Mandatory merge policy](#mandatory-merge-policy) |
+| Credential leaks | Credentials never in model input; reviews containing a host credential are withheld; Gitleaks on commit, push and PR | [Prompt injection](#prompt-injection) |
+| Not knowing what happened | Live monitor; append-only audit log with replay; exported traces | [Live monitoring](#live-monitoring), [Audit trail and traces](#audit-trail-and-traces) |
+
+Sending a review comment is automatic and needs no confirmation: it is posted as a
+`COMMENT`, never as an approval, and can be deleted. Merging needs the policy checks
+above and is off unless `COBRA_AUTO_MERGE=true`.
+
 ## Tool authorization
 
 - The review agent has seven registered tools: `list_files`, `read_file`,
@@ -133,6 +152,76 @@ a model resisting this set does not show that prompt injection is solved.
   messages and can repeat injected wording in later rounds.
 - Detection is per line. For tool results, the reported line is the line within
   the tool result, not necessarily the file line.
+
+## Kill switch
+
+| Action | Command | Effect |
+| --- | --- | --- |
+| Cancel one review | `make kill JOB=<id>`, **Cancel** in the monitor, or `DELETE /review/jobs/<id>` | A queued job becomes `cancelled` at once and frees its slot. A running job becomes `cancelling` at once and stops at its next checkpoint |
+| Stop everything | `make kill` (with the host started by `make monitor`) or **Stop all reviews** | Cancels every active and queued review and refuses new submissions |
+| Resume | `make resume` or **Resume reviews** | Accepts reviews again |
+
+The agent checks for cancellation before every model call, after every model
+answer, and **before every tool call**. Tool calls the model requested in a
+cancelled round are never run, and a result that arrives after cancellation is
+discarded, so it never reaches the publisher. Kill commands only contact the
+local host. Proven by `test_agent_cancellation_blocks_tool_returned_by_inflight_model`,
+`test_cancel_after_inference_prevents_requested_tool`,
+`test_cancellation_frees_queued_slot_and_discards_running_result`,
+`test_monitor_stops_reviews_and_resumes_with_local_controls`,
+`test_kill_switch_commands_only_contact_localhost` and
+`test_kill_switch_cancellation_is_recorded` (the audit log records it).
+
+**Limits.** Cancellation is cooperative. A model request that is already running
+is not interrupted: Ollama keeps generating until the request returns or reaches
+its timeout (up to four minutes), and only then does the job stop. The stop-all
+pause is held in memory and is lifted when the server restarts.
+
+## Live monitoring
+
+`make monitor` serves a dashboard on loopback port 8081, separate from the
+tunnelled API. It shows each job's state, time in queue and running, every model
+round, and every tool call with its outcome (`ok`, `rejected`, `repeated`,
+`skipped`), and provides the kill-switch controls. Controls need a local control
+token and a loopback origin. The host terminal logs job state changes and
+sanitized `cobra.security_event` lines. Each GitHub Actions run summary shows the
+agent's tool calls and the review.
+
+**Limits.** The dashboard keeps recent jobs in memory only. It shows tool names and
+outcomes, not the model's reasoning, and it does not show token counts or cost.
+Tokens and model time per call are in the audit log (`make audit JOB=<id>`). The
+model runs locally, so there is no per-call billing to show.
+
+## Audit trail and traces
+
+Every review writes an append-only audit log on the host, named after its job ID:
+
+- `audit/<job-id>.jsonl`: one numbered, timestamped event per line. It records the
+  review's start with SHA-256 fingerprints of the prompt, diff and snapshot; every
+  model request and answer with tool requests, tokens and duration; every tool call
+  with its full arguments, result, result fingerprint and status; why the loop
+  stopped; sanitized security events; and how the review ended (finished, failed,
+  cancelled, or a trust-boundary violation).
+- `audit/<job-id>.inputs.json`: the prompt, diff and snapshot needed to replay it.
+
+| Command | Purpose |
+| --- | --- |
+| `make audit` | List recent reviews |
+| `make audit JOB=<id> [FULL=1]` | Show one review step by step |
+| `make replay JOB=<id>` | Re-run every logged tool call on the saved inputs and confirm each result matches |
+| `make trace JOB=<id> NAME=<name>` | Publish a finished run into `traces/` as the exact events plus a readable version |
+
+The `audit/` directory is ignored by Git and created owner-only (`700`, files
+`600`). Tokens and request headers are never written. Auditing is on by default
+(`COBRA_AUDIT=0` turns it off; `COBRA_AUDIT_DIR` moves it), and a broken audit
+directory never stops a review. `make trace` refuses incomplete runs and runs that
+contain GitHub tokens, cloud keys, private keys, bearer tokens or the host's own
+token values.
+
+**Limits.** Audit files contain the reviewed code and the prompts, and nothing
+deletes old ones. Replay re-runs the tools, not the model: model answers are
+recorded but not reproducible. The GitHub steps around a review (posting the
+comment, the merge decision) are in the Actions run log, not in the audit file.
 
 ## Mandatory merge policy
 

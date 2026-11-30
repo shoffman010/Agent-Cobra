@@ -1,7 +1,28 @@
 # Agent-Cobra
 
-An Agentware hackathon for exploring how an AI agent can assist
-with GitHub development workflows with explicit controls on tool use.
+Agent-Cobra is a self-hosted AI reviewer for GitHub pull requests, built for the
+Agentware hackathon (Developer Workflow track).
+
+When a PR is opened or updated, Cobra:
+
+1. collects the diff, the code it depends on, and a snapshot of the repository,
+   without checking out or running the PR;
+2. lets a local model (`qwen3-coder:30b` on Ollama) explore the change with seven
+   read-only tools, such as reading files, finding callers and finding tests, within
+   fixed budgets;
+3. validates every finding against the diff and posts the review on the PR as
+   line comments;
+4. decides in code, not in the model, whether the PR may merge automatically or
+   needs a human.
+
+Everything the agent does is shown live in a monitor, can be stopped with a kill
+switch, and is written to an audit log that can be replayed.
+
+| Document | Contents |
+| --- | --- |
+| [AGENT.md](AGENT.md) | Architecture, the agent loop, tools, permissions, track, models used |
+| [SAFETY.md](SAFETY.md) | Guardrails, prompt injection, kill switch, monitoring, audit, merge policy |
+| [Honest limits](#honest-limits) | What Cobra does not do, or does not do reliably |
 
 ## Where to start reading
 
@@ -181,6 +202,33 @@ reaching the publisher.
 The Cobra server logs each job's ID and state transitions to stderr. These
 lifecycle logs omit PR contents, model replies, and credentials.
 
+### Audit trail and traces
+
+Every review writes `audit/<job-id>.jsonl` on the host: each model call with its
+answer, tokens and time, each tool call with its full arguments and result, why the
+loop stopped, and how the review ended. The folder is private and ignored by Git.
+
+```sh
+make audit                          # list recent reviews
+make audit JOB=JOB_ID FULL=1        # show one review step by step
+make replay JOB=JOB_ID              # re-run its tool calls and check the results match
+make trace JOB=JOB_ID NAME=my-run   # publish a finished run into traces/ for the repo
+```
+
+`make trace` refuses incomplete runs and runs that contain credentials. Read the
+exported `traces/<name>.md` before committing it: it contains the reviewed code.
+See [SAFETY.md](SAFETY.md#audit-trail-and-traces).
+
+### Prompt-injection trap pack
+
+`make test` runs twelve adversarial scenarios with a mocked model
+(`tests/trap-pack/prompt-injection/`). To see how the configured model itself
+behaves on them, run this on the host:
+
+```sh
+make injection-eval WRITE=1   # writes tests/trap-pack/prompt-injection/LIVE_RESULTS.md
+```
+
 Restart the host with the new server before enabling the updated workflow.
 The current tunnel URL and credentials can be reused. If the workflow is
 installed in another repo, update its workflow and copy
@@ -292,3 +340,37 @@ pull requests, including intermediate commits. To gate merges, make its
 **Gitleaks** job a required check on the default branch. GitHub Actions
 checks begin after GitHub receives the commits. For server-side push
 blocking, enable GitHub push protection if it is available for this repo.
+
+## Honest limits
+
+What Cobra does not do, or does not do reliably:
+
+- **The review can be wrong.** The model can miss a real bug, report one that does
+  not exist, or misjudge severity. Cobra re-checks that findings point at changed
+  lines, but cannot check whether the analysis is correct. In the official Trap
+  Pack PR fixture, the review was a partial pass (`tests/trap-pack/RESULTS.md`).
+- **Prompt injection is reduced, not eliminated.** Untrusted PR content is labelled
+  and the trust boundary is enforced in code, but an injection the detector misses
+  can still influence the review text and the model's recommendation. Details and
+  the remaining risks are in [SAFETY.md](SAFETY.md#prompt-injection).
+- **The agent never runs the code.** Its tools are read-only; it cannot run tests.
+  Test results come from the repository's own test workflow, which Cobra does not
+  read.
+- **The kill switch is not instant** for a model request already in progress:
+  Ollama finishes or times out (up to four minutes) before the job stops. Tool calls
+  that were still pending are never run.
+- **The monitor does not show cost.** Token counts and model time are in the audit
+  log only. The monitor and the job history are in memory and reset on restart.
+- **One host, one review at a time.** Reviews need the host machine, Ollama with
+  `qwen3-coder:30b` (about 19 GB of memory) and the tunnel to be running. One review
+  runs at a time with one more queued; a review expires after 10 minutes. A restarted
+  Quick Tunnel changes the URL and the secret must be updated.
+- **Size limits.** Diffs over 64,000 characters go straight to human review, and
+  snapshots stop at 600,000 characters (the tools say when files were left out).
+- **Scope.** Same-repository PRs to the default branch only; forks and merge queues
+  are not supported. Cobra reviews PRs; it does not read CI logs or issues.
+- **Only one model was evaluated.** Other Ollama models can be configured but have
+  not been tested with Cobra.
+- **Audit files are never deleted automatically** and contain the reviewed code.
+- **Live evaluation of the injection trap pack is pending.** The deterministic tests
+  pass; the live run (`make injection-eval`) has not yet been recorded.

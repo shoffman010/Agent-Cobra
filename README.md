@@ -219,6 +219,9 @@ make trace JOB=JOB_ID NAME=my-run   # publish a finished run into traces/ for th
 exported `traces/<name>.md` before committing it: it contains the reviewed code.
 See [SAFETY.md](SAFETY.md#audit-trail-and-traces).
 
+The [recorded review traces](traces/README.md) show a review with tool calls,
+a cancelled job, and a completed review with inline findings.
+
 ### Prompt-injection trap pack
 
 `make test` runs twelve adversarial scenarios with a mocked model

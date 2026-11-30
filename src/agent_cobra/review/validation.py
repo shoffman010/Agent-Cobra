@@ -33,29 +33,10 @@ def parse_review(
     skipped so that a useful overall review is not lost just because the model
     referenced a line that is not present in the diff.
     """
-    try:
-        review = json.loads(content)
-    except (json.JSONDecodeError, RecursionError):
+    envelope = parse_review_envelope(content)
+    if envelope is None:
         return None
-
-    if not isinstance(review, dict):
-        return None
-
-    if set(review) != {"review", "inline_findings"}:
-        return None
-
-    review_text = review.get("review")
-    findings = review.get("inline_findings")
-
-    if (
-        not isinstance(review_text, str)
-        or not review_text.strip()
-        or len(review_text) > 5000
-    ):
-        return None
-
-    if not isinstance(findings, list) or len(findings) > 20:
-        return None
+    review_text, findings = envelope
 
     valid_findings: list[dict] = []
     seen_coordinates: set[tuple[str, int, str]] = set()
@@ -87,6 +68,35 @@ def parse_review(
         "review": review_text,
         "inline_findings": valid_findings,
     }
+
+
+def parse_review_envelope(content: str) -> tuple[str, list] | None:
+    """Decode the review object before validating individual findings and line references."""
+    try:
+        review = json.loads(content)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+
+    if not isinstance(review, dict):
+        return None
+
+    if set(review) != {"review", "inline_findings"}:
+        return None
+
+    review_text = review.get("review")
+    findings = review.get("inline_findings")
+
+    if (
+        not isinstance(review_text, str)
+        or not review_text.strip()
+        or len(review_text) > 5000
+    ):
+        return None
+
+    if not isinstance(findings, list) or len(findings) > 20:
+        return None
+
+    return review_text, findings
 
 
 def _normalize_finding(

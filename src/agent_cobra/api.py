@@ -276,5 +276,6 @@ def run_chat(
 
 if __name__ == "__main__":
     logging.basicConfig(format="%(asctime)s %(message)s")
-    logging.getLogger("agent_cobra.review.jobs").setLevel(logging.INFO)
+    for name in ("jobs", "runner"):
+        logging.getLogger(f"agent_cobra.review.{name}").setLevel(logging.INFO)
     main()

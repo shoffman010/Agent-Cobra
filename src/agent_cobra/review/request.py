@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .diff_parser import LineReferenceMap, annotate_diff
-from .tools import ReviewTools, parse_snapshot
+from .tools import ReviewTools, parse_snapshot, snapshot_omitted
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "code_review.md"
 REVIEW_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8")
@@ -52,7 +52,10 @@ def prepare_review(payload: object, allowed_repo: str) -> PreparedReview:
 
     try:
         if "snapshot" in payload:
-            tools = ReviewTools(parse_snapshot(payload["snapshot"]), diff)
+            snapshot = payload["snapshot"]
+            tools = ReviewTools(
+                parse_snapshot(snapshot), diff, omitted=snapshot_omitted(snapshot),
+            )
         if review_format == "github_review":
             messages, changed_files, line_references = structured_review_prompt(
                 payload, diff, dependencies,

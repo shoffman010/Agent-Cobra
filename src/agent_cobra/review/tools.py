@@ -17,6 +17,7 @@ MAX_GREP_HITS = 50
 MAX_LIST_FILES = 300
 MAX_DEFINITIONS = 3
 MAX_CALLERS = 20
+MAX_TESTS = 20
 
 
 class ToolError(ValueError):
@@ -27,10 +28,26 @@ class ToolError(ValueError):
 class ReviewTools:
     files: dict[str, str]
     diff: str = ""
+    omitted: int = 0  # repository files left out of the snapshot because of size limits
     _trees: dict[str, ast.Module | None] = field(default_factory=dict, repr=False)
 
     def run(self, name: str, arguments: object) -> str:
         """Run one tool call. Raises ToolError for requests the model got wrong."""
+        result = self._run(name, arguments)
+        if self.omitted and name in SEARCH_TOOLS:
+            # Searches can miss matches in left-out files: say so, and keep room for
+            # the note so the size cap never cuts it off.
+            note = f"\n[{self.incomplete_note()} Results may be missing.]"
+            return _cap(result, MAX_RESULT_CHARS - len(note)) + note
+        return result
+
+    def incomplete_note(self) -> str:
+        return (
+            f"The snapshot is incomplete: {self.omitted} repository file(s) were left out "
+            "because of size limits."
+        )
+
+    def _run(self, name: str, arguments: object) -> str:
         if name not in TOOL_NAMES:
             raise ToolError(f"Unknown tool '{name}'. Available: {', '.join(sorted(TOOL_NAMES))}.")
         if not isinstance(arguments, Mapping):
@@ -119,11 +136,64 @@ class ReviewTools:
                 return "diff --git " + section
         return f"{path} is not changed in this PR."
 
+    def _find_tests(self, arguments: Mapping) -> str:
+        has_symbol, has_path = "symbol" in arguments, "path" in arguments
+        if has_symbol == has_path:
+            raise ToolError("Give exactly one of 'symbol' or 'path'.")
+        if has_symbol:
+            return self._tests_using_symbol(_symbol(arguments))
+        return self._tests_for_file(_string(arguments, "path", required=True, limit=500))
+
+    def _tests_using_symbol(self, symbol: str) -> str:
+        """Test functions whose body refers to `symbol` (as a name or an attribute)."""
+        hits = []
+        for path, tree in self._test_trees():
+            for test in _test_functions(tree):
+                if any(
+                    (isinstance(node, ast.Name) and node.id == symbol)
+                    or (isinstance(node, ast.Attribute) and node.attr == symbol)
+                    for node in ast.walk(test)
+                ):
+                    hits.append(f"{path}:{test.lineno}: {test.name}")
+        if not hits:
+            return f"No tests use {symbol}."
+        more = f"\n[{len(hits) - MAX_TESTS} more tests not shown]" if len(hits) > MAX_TESTS else ""
+        return "\n".join(hits[:MAX_TESTS]) + more
+
+    def _tests_for_file(self, path: str) -> str:
+        """Test files that import the module in `path`, or are named after it."""
+        if not path.endswith(".py"):
+            raise ToolError("'path' must be a Python file such as src/pkg/items.py.")
+        module = path.rsplit("/", 1)[-1].removesuffix(".py")
+        if module == "__init__":  # a package: tests import the package name
+            module = path.rsplit("/", 2)[-2] if path.count("/") else module
+        found = []
+        for test_path, tree in self._test_trees():
+            name = test_path.rsplit("/", 1)[-1]
+            named_after = name in (f"test_{module}.py", f"{module}_test.py")
+            if named_after or _imports_module(tree, module):
+                tests = [f"{t.name} (line {t.lineno})" for t in _test_functions(tree)]
+                listed = ", ".join(tests[:10]) + (f", … {len(tests) - 10} more" if len(tests) > 10 else "")
+                found.append(f"{test_path}: {len(tests)} tests: {listed or 'none'}")
+        return "\n".join(found) or f"No test file imports or is named after {module}."
+
     # --- helpers ------------------------------------------------------------
+
+    def _test_trees(self):
+        for path, tree in self._python_trees():
+            name = path.rsplit("/", 1)[-1]
+            in_test_dir = any(part in ("tests", "test") for part in path.split("/")[:-1])
+            if name.startswith("test_") or name.endswith("_test.py") or (in_test_dir and name != "conftest.py"):
+                yield path, tree
 
     def _existing_path(self, arguments: Mapping) -> str:
         path = _string(arguments, "path", required=True, limit=500)
         if path not in self.files:
+            if self.omitted:
+                raise ToolError(
+                    f"'{path}' is not in the snapshot. {self.incomplete_note()} "
+                    "The file may exist but be too large to include; do not assume it is missing."
+                )
             raise ToolError(f"'{path}' is not in the snapshot. Use list_files to see paths.")
         return path
 
@@ -155,6 +225,14 @@ def parse_snapshot(value: object) -> dict[str, str]:
     return dict(files)
 
 
+def snapshot_omitted(value: object) -> int:
+    """How many repository files the snapshot left out (0 when not reported)."""
+    omitted = value.get("omitted", 0) if isinstance(value, dict) else 0
+    if isinstance(omitted, bool) or not isinstance(omitted, int) or not 0 <= omitted <= 1_000_000:
+        raise ValueError("Invalid snapshot omitted count")
+    return omitted
+
+
 def _safe_path(path: str) -> bool:
     parts = path.split("/")
     return (
@@ -166,10 +244,10 @@ def _safe_path(path: str) -> bool:
     )
 
 
-def _cap(text: str) -> str:
-    if len(text) <= MAX_RESULT_CHARS:
+def _cap(text: str, limit: int = MAX_RESULT_CHARS) -> str:
+    if len(text) <= limit:
         return text
-    return text[:MAX_RESULT_CHARS] + "\n[Result truncated]"
+    return text[:limit] + "\n[Result truncated]"
 
 
 def _string(arguments: Mapping, key: str, *, required: bool, limit: int) -> str | None:
@@ -197,6 +275,27 @@ def _symbol(arguments: Mapping) -> str:
     if not symbol.isidentifier():
         raise ToolError("'symbol' must be a plain Python name such as load_items.")
     return symbol
+
+
+def _test_functions(tree: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """pytest/unittest-style tests: functions or methods whose name starts with test."""
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
+    tests = [n for n in ast.walk(tree) if isinstance(n, kinds) and n.name.startswith("test")]
+    return sorted(tests, key=lambda node: node.lineno)
+
+
+def _imports_module(tree: ast.Module, module: str) -> bool:
+    """Does the file import `module` (e.g. 'items' from 'pkg.items' or 'from pkg import items')?"""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name.split(".")[-1] == module for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[-1] == module:
+                return True  # from pkg.items import x
+            if any(alias.name == module for alias in node.names):
+                return True  # from pkg import items
+    return False
 
 
 def _schema(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -264,9 +363,18 @@ TOOL_SCHEMAS = [
         {"path": _PATH},
         ["path"],
     ),
+    _schema(
+        "find_tests",
+        "Find candidate Python tests that reference a symbol or source file. "
+        "Give exactly one of symbol or path. Use it to check whether a change is tested.",
+        {"symbol": _SYMBOL, "path": _PATH},
+        [],
+    ),
 ]
 TOOL_ARGUMENTS = {
     schema["function"]["name"]: set(schema["function"]["parameters"]["properties"])
     for schema in TOOL_SCHEMAS
 }
 TOOL_NAMES = set(TOOL_ARGUMENTS)
+# Tools whose answer depends on seeing every file; they warn when the snapshot is incomplete.
+SEARCH_TOOLS = {"list_files", "grep", "find_callers", "get_definition", "find_tests"}

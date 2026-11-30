@@ -1,5 +1,6 @@
 """Run model calls and convert their replies into Cobra review results."""
 
+import logging
 from collections.abc import Callable
 
 from httpx import HTTPError
@@ -11,6 +12,8 @@ from .request import PreparedReview
 from .schema import REVIEW_SCHEMA
 from .validation import parse_review
 
+
+LOGGER = logging.getLogger(__name__)
 
 FIND_CALLERS_TOOL = {
     "type": "function",
@@ -41,18 +44,22 @@ def run_prepared_review(
     model: str,
     review: PreparedReview,
     control: JobControl | None = None,
+    *,
+    on_step: Callable[[str], None] | None = None,
 ) -> dict:
     schema = REVIEW_SCHEMA if review.structured else None
     trace = None
+    report = on_step if on_step is not None else LOGGER.info
     try:
         if review.tools is None:
+            report("No snapshot in request: single model call, no agent")
             answer = run_review(
                 client, model, review.messages, output_schema=schema, control=control,
             )
         else:
             answer, trace = run_agent_review(
                 client, model, review.messages, review.tools,
-                output_schema=schema, control=control,
+                output_schema=schema, control=control, on_step=report,
             )
     except (ConnectionError, HTTPError, ResponseError, ValueError):
         raise ReviewFailure("Ollama request failed") from None

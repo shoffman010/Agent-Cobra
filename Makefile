@@ -1,4 +1,4 @@
-.PHONY: init serve tunnel chat init-ci install-ci review-local sandbox test test-review clean
+.PHONY: init serve tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
 
 BASE ?= HEAD~1
 HEAD ?= HEAD
@@ -46,6 +46,9 @@ review-local:
 # Demo and tests
 sandbox:
 	@$(COBRA_PYTHON_NO_ENV) -m scripts.create_sandbox --target "$$TARGET"
+
+agent-demo:
+	@$(COBRA_SOURCE) $(COBRA_PYTHON) -m scripts.agent_demo --base "$$BASE" --head "$$HEAD"
 
 test:
 	@$(COBRA_PYTHON_NO_ENV) -m pytest -q -s

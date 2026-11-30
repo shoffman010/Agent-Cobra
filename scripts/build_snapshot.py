@@ -1,9 +1,14 @@
 """Print a JSON snapshot of a commit's text files for the review agent's tools.
 
 Reads git objects only; never checks out or runs PR code.
-Usage: python3 -I scripts/build_snapshot.py HEAD_SHA > snapshot.json
-Output: {"files": {"path": "text", ...}}
+
+Usage: python3 -I scripts/build_snapshot.py HEAD_SHA [--base BASE_SHA] > snapshot.json
+Output: {"files": {"path": "text", ...}, "omitted": <number of text files left out>}
+
+With --base, eligible changed files are considered before other files.
+All files are subject to the snapshot limits.
 """
+import argparse
 import json
 import subprocess
 import sys
@@ -20,12 +25,55 @@ MAX_FILES = 2_000
 
 
 def main() -> None:
-    commit = sys.argv[1]
-    # Each entry: "<mode> blob <sha> <size>\t<path>", NUL-separated.
-    entries = git("ls-tree", "-r", "-l", "-z", "--end-of-options", commit).split(b"\0")
+    parser = argparse.ArgumentParser(description="Snapshot a commit's text files as JSON.")
+    parser.add_argument("commit", help="the PR's head commit")
+    parser.add_argument("--base", help="the PR's base commit; its changed files go first")
+    parser.add_argument("--max-total-chars", type=int, default=MAX_TOTAL_CHARS, help=argparse.SUPPRESS)
+    parser.add_argument("--max-file-bytes", type=int, default=MAX_FILE_BYTES, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    snapshot = build(args.commit, args.base, args.max_total_chars, args.max_file_bytes)
+    json.dump(snapshot, sys.stdout, ensure_ascii=False)
+
+
+def build(commit: str, base: str | None, max_total: int, max_file: int) -> dict:
+    blobs = text_blobs(commit)
+    first = changed_paths(base, commit) if base else set()
+    # Changed files first (in path order), then the rest (in path order).
+    blobs.sort(key=lambda blob: (blob[0] not in first, blob[0]))
 
     files: dict[str, str] = {}
+    omitted = 0
     total = 0
+    for path, sha, size in blobs:
+        if size is None or size > max_file or len(files) >= MAX_FILES:
+            omitted += 1
+            continue
+        data = git("cat-file", "blob", sha)
+        if b"\0" in data:
+            continue  # binary, not useful to the tools
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if total + len(text) > max_total:
+            omitted += 1
+            continue
+        files[path] = text
+        total += len(text)
+    return {"files": files, "omitted": omitted}
+
+
+def changed_paths(base: str, head: str) -> set[str]:
+    out = git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", f"{base}...{head}", "--")
+    return {p.decode("utf-8", "replace") for p in out.split(b"\0") if p}
+
+
+def text_blobs(commit: str) -> list[tuple[str, str, int | None]]:
+    """(path, blob sha, size) for every regular text-like file in the commit."""
+    # Each entry: "<mode> blob <sha> <size>\t<path>", NUL-separated.
+    entries = git("ls-tree", "-r", "-l", "-z", "--end-of-options", commit).split(b"\0")
+    blobs = []
     for entry in entries:
         if not entry:
             continue
@@ -34,21 +82,8 @@ def main() -> None:
         path = raw_path.decode("utf-8", "replace")
         if kind != b"blob" or mode == b"120000" or not wanted(path):  # skip symlinks too
             continue
-        if size == b"-" or int(size) > MAX_FILE_BYTES:
-            continue
-        data = git("cat-file", "blob", sha.decode())
-        if b"\0" in data:
-            continue  # binary
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        if total + len(text) > MAX_TOTAL_CHARS or len(files) >= MAX_FILES:
-            break
-        files[path] = text
-        total += len(text)
-
-    json.dump({"files": files}, sys.stdout, ensure_ascii=False)
+        blobs.append((path, sha.decode(), None if size == b"-" else int(size)))
+    return blobs
 
 
 def wanted(path: str) -> bool:

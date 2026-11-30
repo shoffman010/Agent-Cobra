@@ -32,6 +32,22 @@ FINAL_ANSWER_PROMPT = (
     "Tool use has ended. Using only the evidence above, return the final review now "
     "in the required format."
 )
+FORMAT_ANSWER_PROMPT = (
+    "You have finished using tools. Using only the evidence above, return the final "
+    "review now in the required format."
+)
+
+
+def _fits_schema(content: str | None, schema: dict) -> bool:
+    """Is `content` already a JSON object with the schema's required top-level keys?
+
+    A shallow check to avoid an extra model call; the API validates the answer fully.
+    """
+    try:
+        value = json.loads(content or "")
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(value, dict) and all(key in value for key in schema.get("required", []))
 
 
 @dataclass(frozen=True)
@@ -102,6 +118,17 @@ def run_agent_review(
     def finished(reason: str) -> None:
         report(f"{reason} after {len(trace)} tool calls, {clock() - started:.1f} s")
 
+    def _final_answer() -> Message:
+        """One last call: no tools offered, and the required output format enforced."""
+        report("asking the model for the final answer (no more tools)")
+        final = client.chat(
+            model=model, messages=history, options=options, format=output_schema
+        ).message
+        if final.tool_calls:
+            raise ValueError("Review requested a tool after tool use ended")
+        finished("model answered")
+        return final
+
     for round_number in range(1, limits.max_rounds + 1):
         if clock() >= deadline:
             report("time budget used up")
@@ -111,16 +138,23 @@ def run_agent_review(
             break
 
         report(f"round {round_number}: asking the model")
+        # No `format` here: with a JSON schema forced, some models answer straight away
+        # in JSON and never call a tool. The format is applied in the final call instead.
         answer = client.chat(
             model=model,
             messages=history,
             tools=TOOL_SCHEMAS,
             options=options,
-            format=output_schema,
         ).message
         if not answer.tool_calls:
-            finished(f"round {round_number}: model answered")
-            return answer, trace  # the model decided it has enough evidence
+            # The model decided it has enough evidence.
+            if output_schema is None or _fits_schema(answer.content, output_schema):
+                finished(f"round {round_number}: model answered")
+                return answer, trace
+            report(f"round {round_number}: model finished using tools")
+            history.append(answer)  # keep its reasoning for the formatted answer
+            history.append({"role": "user", "content": FORMAT_ANSWER_PROMPT})
+            return _final_answer(), trace
 
         report(f"round {round_number}: model requested {len(answer.tool_calls)} tool call(s)")
         history.append(answer)
@@ -157,10 +191,5 @@ def run_agent_review(
             report(f"round {round_number}: {name} {described} -> {status}, {len(result)} chars")
 
     # A limit was reached: one last call without tools, so the model must answer.
-    report("asking the model for the final answer (no more tools)")
     history.append({"role": "user", "content": FINAL_ANSWER_PROMPT})
-    final = client.chat(model=model, messages=history, options=options, format=output_schema).message
-    if final.tool_calls:
-        raise ValueError("Review requested a tool after tool use ended")
-    finished("model answered")
-    return final, trace
+    return _final_answer(), trace

@@ -14,6 +14,7 @@ from agent_cobra import api
 from agent_cobra.review.agent import (
     AGENT_INSTRUCTIONS,
     FINAL_ANSWER_PROMPT,
+    FORMAT_ANSWER_PROMPT,
     AgentLimits,
     run_agent_review,
 )
@@ -172,13 +173,89 @@ def test_tool_request_after_the_end_is_an_error():
         run_agent_review(client, "m", MESSAGES, tools(), limits=AgentLimits(max_rounds=1))
 
 
-def test_structured_output_settings_are_passed_every_round():
-    schema = {"type": "object"}
-    client = model(asks(call("list_files", {})), says("{}"))
-    run_agent_review(client, "m", MESSAGES, tools(), output_schema=schema)
-    for chat_call in client.chat.call_args_list:
-        assert chat_call.kwargs["format"] == schema
-        assert chat_call.kwargs["options"] == {"num_ctx": 32_768, "temperature": 0, "num_predict": 4096}
+SCHEMA = {"type": "object", "required": ["review", "inline_findings"]}
+VALID_JSON = json.dumps({"review": "Fine.", "inline_findings": []})
+STRUCTURED_OPTIONS = {"num_ctx": 32_768, "temperature": 0, "num_predict": 4096}
+
+
+def test_tool_rounds_do_not_force_the_json_format():
+    client = model(asks(call("list_files", {})), says(VALID_JSON))
+
+    run_agent_review(client, "m", MESSAGES, tools(), output_schema=SCHEMA)
+
+    for chat_call in client.chat.call_args_list:  # both calls are tool rounds
+        assert "format" not in chat_call.kwargs
+        assert chat_call.kwargs["tools"] == TOOL_SCHEMAS
+        assert chat_call.kwargs["options"] == STRUCTURED_OPTIONS
+
+
+def test_answer_already_in_the_format_needs_no_extra_call():
+    client = model(asks(call("list_files", {})), says(VALID_JSON))
+
+    answer, _ = run_agent_review(client, "m", MESSAGES, tools(), output_schema=SCHEMA)
+
+    assert answer.content == VALID_JSON
+    assert client.chat.call_count == 2
+
+
+def test_plain_text_answer_gets_one_formatted_call():
+    client = model(
+        asks(call("find_callers", {"symbol": "load_items"})),
+        says("report.py loops over None, so it crashes."),  # done with tools, but not JSON
+        says(VALID_JSON),
+    )
+
+    answer, trace = run_agent_review(client, "m", MESSAGES, tools(), output_schema=SCHEMA)
+
+    assert answer.content == VALID_JSON
+    assert len(trace) == 1
+    last = client.chat.call_args_list[-1].kwargs
+    assert last["format"] == SCHEMA
+    assert "tools" not in last
+    # The model's own reasoning is kept, then it is asked for the formatted review.
+    assert last["messages"][-2].content == "report.py loops over None, so it crashes."
+    assert last["messages"][-1] == {"role": "user", "content": FORMAT_ANSWER_PROMPT}
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["", "not json", "[]", '{"review": "only half"}', '{"review": "x", "inline_findings": [', None],
+)
+def test_answers_that_do_not_fit_the_schema_are_reformatted(content):
+    client = model(says(content), says(VALID_JSON))
+    answer, _ = run_agent_review(client, "m", MESSAGES, tools(), output_schema=SCHEMA)
+    assert answer.content == VALID_JSON
+    assert client.chat.call_args_list[-1].kwargs["format"] == SCHEMA
+
+
+def test_limit_reached_final_call_uses_the_format():
+    client = model(asks(call("list_files", {})), says(VALID_JSON))
+    run_agent_review(
+        client, "m", MESSAGES, tools(), output_schema=SCHEMA, limits=AgentLimits(max_rounds=1)
+    )
+    last = client.chat.call_args_list[-1].kwargs
+    assert last["format"] == SCHEMA
+    assert last["messages"][-1] == {"role": "user", "content": FINAL_ANSWER_PROMPT}
+
+
+def test_without_a_schema_a_plain_answer_is_final():
+    client = model(says("Looks good."))
+    answer, _ = run_agent_review(client, "m", MESSAGES, tools())
+    assert answer.content == "Looks good."
+    assert client.chat.call_count == 1
+
+
+def test_formatted_call_is_shown_in_the_step_log():
+    steps = []
+    client = model(says("plain text"), says(VALID_JSON))
+    run_agent_review(
+        client, "m", MESSAGES, tools(), output_schema=SCHEMA, on_step=steps.append, clock=lambda: 0.0
+    )
+    assert steps[-3:] == [
+        "round 1: model finished using tools",
+        "asking the model for the final answer (no more tools)",
+        "model answered after 0 tool calls, 0.0 s",
+    ]
 
 
 # --- through the HTTP API ---------------------------------------------------------------

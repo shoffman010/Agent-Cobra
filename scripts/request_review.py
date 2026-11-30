@@ -13,17 +13,27 @@ POLL_TIMEOUT = 12 * 60
 REQUEST_TIMEOUT = 15
 MAX_RESPONSE_BYTES = 400_000
 JOBS_PATH = "/review/jobs"
+LOCAL_API = "http://127.0.0.1:8080"
+LOCAL_MONITOR = "http://127.0.0.1:8081"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cancel", metavar="JOB_ID")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--cancel", metavar="JOB_ID")
+    actions.add_argument("--kill", metavar="JOB_ID", nargs="?", const="",
+                         help="Cancel a local job, or pause all reviews if no ID is supplied.")
+    actions.add_argument("--resume", action="store_true", help="Resume local review submissions.")
     args = parser.parse_args()
-    base_url = os.getenv("COBRA_URL", "").strip() or "http://127.0.0.1:8080"
+    base_url = os.getenv("COBRA_URL", "").strip() or LOCAL_API
     token = os.getenv("COBRA_TOKEN", "").strip()
     try:
         if args.cancel is not None:
             result = cancel_review(base_url, token, args.cancel)
+        elif args.kill:
+            result = cancel_review(LOCAL_API, token, args.kill)
+        elif args.kill == "" or args.resume:
+            result = control_local_reviews(token, resume=args.resume)
         else:
             result = request_review(
                 base_url, token, json.load(sys.stdin),
@@ -92,6 +102,14 @@ def cancel_review(base_url: str, token: str, job_id: str) -> dict:
         raise ValueError("Could not send cancellation to Cobra.") from None
 
 
+def control_local_reviews(token: str, *, resume: bool) -> dict:
+    action = "resume" if resume else "stop"
+    try:
+        return send_request(LOCAL_MONITOR, token, "POST", f"/control/{action}", (200,))
+    except (OSError, http.client.HTTPException):
+        raise ValueError("Could not reach the local monitor. Start Cobra with make monitor.") from None
+
+
 def send_request(
     base_url: str, token: str, method: str, path: str, expected: tuple[int, ...],
     body: bytes | None = None,
@@ -116,7 +134,7 @@ def send_request(
         connection.request(method, path, body, headers)
         response = connection.getresponse()
         if response.status not in expected:
-            raise CobraHTTPError(method, response.status)
+            raise CobraHTTPError(method, response.status, path)
         data = response.read(MAX_RESPONSE_BYTES + 1)
     finally:
         connection.close()
@@ -135,8 +153,9 @@ def job_path(job_id: str) -> str:
 
 
 class CobraHTTPError(ValueError):
-    def __init__(self, method: str, status: int) -> None:
-        super().__init__(f"Cobra {method} {JOBS_PATH} returned HTTP {status}.")
+    def __init__(self, method: str, status: int, path: str = JOBS_PATH) -> None:
+        endpoint = JOBS_PATH if path.startswith(JOBS_PATH) else path
+        super().__init__(f"Cobra {method} {endpoint} returned HTTP {status}.")
         self.status = status
 
 

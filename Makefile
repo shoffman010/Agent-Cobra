@@ -1,8 +1,8 @@
-.PHONY: init serve serve-monitor monitor tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
+.PHONY: init serve serve-monitor monitor kill resume tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
 
 BASE ?= HEAD~1
 HEAD ?= HEAD
-export REPO TARGET BASE HEAD
+export REPO TARGET BASE HEAD JOB
 
 # The host settings come from .env. Keep inherited shell settings out of these commands.
 COBRA_PYTHON_NO_ENV = uv run --no-env-file python
@@ -33,6 +33,12 @@ monitor:
 	else \
 		COBRA_MONITOR_OPEN=1 $(MAKE) --no-print-directory serve-monitor; \
 	fi
+
+kill:
+	@$(COBRA_PYTHON) scripts/request_review.py --kill="$$JOB"
+
+resume:
+	@$(COBRA_PYTHON) scripts/request_review.py --resume
 
 tunnel:
 	$(call ensure_tool,cloudflared)

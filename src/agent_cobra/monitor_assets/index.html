@@ -18,9 +18,16 @@
         <p id="connection" class="connection" data-connected="false" role="status">
           <span class="dot" aria-hidden="true"></span><span id="connection-label">Connecting</span>
         </p>
-        <button id="pop-out" class="pop-out" type="button" hidden>Pop out <span aria-hidden="true">↗</span></button>
+        <button id="pop-out" class="monitor-button" type="button" hidden>Pop out <span aria-hidden="true">↗</span></button>
       </div>
     </header>
+
+    <div class="review-controls">
+      <button id="stop-reviews" class="monitor-button stop-button" type="button" hidden>Stop all reviews</button>
+      <button id="resume-reviews" class="monitor-button" type="button" hidden>Resume reviews</button>
+      <span id="review-mode"></span>
+      <span id="control-feedback" role="status"></span>
+    </div>
 
     <section class="metrics" aria-label="Queue overview">
       <article><h2>Review worker</h2><p id="worker">—</p></article>
@@ -38,6 +45,13 @@
         <div class="activity-head">
           <div><h2>Activity</h2><p id="selection" class="selection">No job selected</p></div>
           <span id="elapsed" class="elapsed" hidden></span>
+        </div>
+        <div id="job-details" class="job-details" hidden>
+          <span>Job ID</span>
+          <code id="full-job-id"></code>
+          <button id="copy-job-id" class="monitor-button" type="button">Copy job ID</button>
+          <span id="copy-status" role="status"></span>
+          <button id="cancel-review" class="monitor-button stop-button" type="button" hidden>Cancel review</button>
         </div>
         <ol id="events" class="timeline" aria-label="Job events"></ol>
         <p id="waiting-for-events" class="empty">Queue and tool events will appear here as Cobra works.</p>

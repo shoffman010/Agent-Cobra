@@ -1,4 +1,4 @@
-.PHONY: init serve serve-monitor monitor kill resume audit replay tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
+.PHONY: init serve serve-monitor monitor kill resume audit replay trace tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
 
 BASE ?= HEAD~1
 HEAD ?= HEAD
@@ -47,6 +47,11 @@ audit:
 replay:
 	@test -n "$$JOB" || { echo "Usage: make replay JOB=<job id or prefix>" >&2; exit 1; }
 	@$(COBRA_SOURCE) $(COBRA_PYTHON) -m scripts.audit_replay --job "$$JOB" --replay
+
+# Publish one real run from the private audit log into traces/ (checked for secrets first).
+trace:
+	@test -n "$$JOB" || { echo "Usage: make trace JOB=<job id or prefix> [NAME=short-name]" >&2; exit 1; }
+	@$(COBRA_SOURCE) $(COBRA_PYTHON) -m scripts.export_trace --job "$$JOB" --name "$(NAME)"
 
 tunnel:
 	$(call ensure_tool,cloudflared)

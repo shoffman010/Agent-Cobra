@@ -1,9 +1,12 @@
 """Test the polling client with scripted responses and no network or sleeps."""
 
+import io
+import json
 from unittest.mock import Mock
 
 import pytest
 
+from agent_cobra.review_limits import MAX_REVIEW_DIFF_CHARS
 from scripts import request_review
 
 BASE_URL = "https://cobra.example.com"
@@ -95,3 +98,26 @@ def test_kill_switch_commands_only_contact_localhost(monkeypatch, transport, arg
     request_review.main()
 
     assert transport.call_args.args[:4] == (base_url, TOKEN, method, path)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_workflow_holds_only_diffs_over_the_api_limit(monkeypatch, capsys, extra):
+    diff = "é" * (MAX_REVIEW_DIFF_CHARS + extra)
+    monkeypatch.setattr(request_review.sys, "argv", ["request_review.py", "--hold-oversized-diff"])
+    monkeypatch.setattr(request_review.sys, "stdin", io.StringIO(json.dumps({"diff": diff})))
+    submit = Mock(return_value={"review": "Reviewed", "policy_review_complete": True})
+    monkeypatch.setattr(request_review, "request_review", submit)
+
+    request_review.main()
+
+    result = json.loads(capsys.readouterr().out)
+    if extra:
+        submit.assert_not_called()
+        assert result["policy_review_complete"] is False
+        assert result["inline_findings"] == []
+        assert "Human review required" in result["review"]
+        assert f"{len(diff):,} characters" in result["review"]
+        assert f"limit is {MAX_REVIEW_DIFF_CHARS:,}" in result["review"]
+    else:
+        submit.assert_called_once()
+        assert result == submit.return_value

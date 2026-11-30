@@ -200,7 +200,7 @@ jobs:
               snapshot: $snapshot[0],
               report_change_risk: true
             }' |
-          python3 -I scripts/request_review.py > "$RUNNER_TEMP/cobra-response.json"
+          python3 -I scripts/request_review.py --hold-oversized-diff > "$RUNNER_TEMP/cobra-response.json"
 
           # Preserve the existing trace summary and keep policy attestation separate
           # from the review publisher's existing response contract.
@@ -244,7 +244,7 @@ jobs:
           {
             echo "## Agent tool calls"
             if [ "$(jq -r 'type' "$RUNNER_TEMP/agent-trace.json")" = null ]; then
-              echo "Cobra returned a review without a tool trace."
+              echo "No agent tool trace was recorded."
             elif [ "$(jq 'length' "$RUNNER_TEMP/agent-trace.json")" -eq 0 ]; then
               echo "The agent answered without calling a tool."
             else

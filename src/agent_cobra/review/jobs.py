@@ -5,6 +5,7 @@ import logging
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from threading import Event, Lock
@@ -25,6 +26,10 @@ class ReviewFailure(Exception):
 
 class JobStopped(Exception):
     """Raised when an agent reaches a cancellation or deadline checkpoint."""
+
+
+class ReviewsPaused(Exception):
+    """Raised when the operator has paused review submissions."""
 
 
 @dataclass
@@ -64,9 +69,13 @@ class ReviewJobs:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="review")
         self._lock = Lock()
         self._jobs: dict[str, ReviewJob] = {}
+        self._paused = False
+        self._inline_cancellations: set[Event] = set()
 
     def submit(self, review: Callable[[JobControl], dict], *, pr_number: int | None = None) -> str | None:
         with self._lock:
+            if self._paused:
+                raise ReviewsPaused
             now = monotonic()
             self._prune(now)
             active = sum(job.future is not None and not job.future.done() for job in self._jobs.values())
@@ -80,6 +89,21 @@ class ReviewJobs:
             self._jobs[job_id] = job
             self._transition(job_id, job, "queued")
             return job_id
+
+    @contextmanager
+    def inline_review(self):
+        control = JobControl(monotonic() + JOB_DEADLINE)
+        with self._lock:
+            if self._paused:
+                raise ReviewsPaused
+            self._inline_cancellations.add(control.cancelled)
+        try:
+            yield control
+            with self._lock:
+                control.check()
+        finally:
+            with self._lock:
+                self._inline_cancellations.discard(control.cancelled)
 
     def status(self, job_id: str) -> dict | None:
         with self._lock:
@@ -113,6 +137,7 @@ class ReviewJobs:
                 "worker_busy": any(job.future and job.future.running() for job in self._jobs.values()),
                 "queued": sum(job.state == "queued" for job in self._jobs.values()),
                 "jobs": jobs,
+                "paused": self._paused,
             }
 
     def cancel(self, job_id: str) -> str | None:
@@ -124,12 +149,26 @@ class ReviewJobs:
                 self._cancel(job_id, job)
             return job.state
 
+    def pause(self) -> None:
+        with self._lock:
+            self._paused = True
+            self._cancel_active()
+
+    def resume(self) -> None:
+        with self._lock:
+            self._paused = False
+
     def close(self) -> None:
         with self._lock:
-            for job_id, job in self._jobs.items():
-                if job.state in ("queued", "running"):
-                    self._cancel(job_id, job)
+            self._cancel_active()
             self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def _cancel_active(self) -> None:
+        for job_id, job in self._jobs.items():
+            if job.state in ("queued", "running"):
+                self._cancel(job_id, job)
+        for cancelled in self._inline_cancellations:
+            cancelled.set()
 
     def _run(self, job_id: str, job: ReviewJob, review: Callable[[JobControl], dict]) -> None:
         with self._lock:

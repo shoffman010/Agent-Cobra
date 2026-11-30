@@ -125,11 +125,16 @@ For a manual launch, use `make serve-monitor` and open `http://127.0.0.1:8081/`.
 
 Submit a PR through the existing workflow or use `make review-local` to
 watch a job move from the queue to a review.
-The read-only dashboard shows job state, elapsed time, model rounds and tool
+The dashboard shows job state, elapsed time, model rounds and tool
 outcomes. It keeps the current process's recent history in memory.
 
-Keep the tunnel pointed at port 8080. The monitor listens separately on
-loopback and has no access to publish or cancel reviews.
+Select a job in the monitor to copy its full ID or cancel that review.
+**Stop all reviews** cancels active and queued reviews and pauses new
+submissions until you choose **Resume reviews**. This pause is held in memory
+and resets on server restart. Chat stays available.
+
+Keep the tunnel pointed at port 8080. The monitor and its stop/resume controls
+listen separately on loopback at port 8081.
 
 ### Background PR reviews
 
@@ -146,9 +151,19 @@ Actions job has a 15-minute deadline.
 
 #### Cancel a review
 
-Copy the job ID from the **Request Cobra review** step in GitHub Actions or
-from the JSON submission response. With the review token and host URL in
+Use **Copy job ID** in the monitor or copy the ID from the **Request Cobra
+review** step in GitHub Actions. From the host, with the review token in
 `.env`, run:
+
+```sh
+make kill JOB=JOB_ID  # Cancel one review
+make kill                   # Stop all reviews and pause submissions
+make resume                 # Accept reviews again
+```
+
+Replace `JOB_ID` with the copied 32-character value. Start Cobra with
+`make monitor` for the stop-all and resume commands. To cancel an individual
+job against the host URL in `.env`, run:
 
 ```bash
 uv run --env-file .env python scripts/request_review.py --cancel JOB_ID

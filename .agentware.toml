@@ -1,0 +1,2 @@
+track = "Developer Workflow"
+pitch = "Agent-Cobra is a self-hosted AI pull-request reviewer: a local model explores each change with read-only tools and posts line comments, while code-enforced policy decides what must go to a human."

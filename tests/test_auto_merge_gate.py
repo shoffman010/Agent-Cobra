@@ -29,6 +29,7 @@ def response(**overrides):
         "review": "Renames a function.",
         "inline_findings": [],
         "merge_recommendation": "approve",
+        "change_risk": "low",
     }
     data.update(overrides)
     return data
@@ -193,6 +194,35 @@ def test_added_line_that_looks_like_a_header_does_not_block():
 
 def test_changed_file_missing_from_snapshot_blocks():
     assert failed(decide(snap=snapshot(["src/other.py"]))) == {"snapshot"}
+
+
+@pytest.mark.parametrize(
+    ("risk", "detail"),
+    [
+        ("medium", "Cobra rated the change as medium risk."),
+        ("high", "Cobra rated the change as high risk."),
+        ("LOW", "Cobra returned no valid change risk."),
+        (["low"], "Cobra returned no valid change risk."),
+        (None, "Cobra returned no valid change risk."),
+    ],
+)
+def test_change_risk_other_than_low_blocks(risk, detail):
+    cobra = response(change_risk=risk)
+    if risk is None:
+        del cobra["change_risk"]  # an older server that does not send it
+
+    decision = decide(cobra=cobra)
+
+    assert failed(decision) == {"change_risk"}
+    assert {c["name"]: c["detail"] for c in decision["checks"]}["change_risk"] == detail
+
+
+def test_low_risk_does_not_override_path_restrictions():
+    pr = pr_data(files=[{"path": "scripts/auto_merge_gate.py"}])
+    diff = RENAME_DIFF.replace("src/app.py", "scripts/auto_merge_gate.py")
+    snap = snapshot(["scripts/auto_merge_gate.py"])
+
+    assert failed(decide(pr=pr, diff=diff, snap=snap)) == {"paths"}
 
 
 def test_snapshot_check_does_not_claim_the_file_was_read():

@@ -86,6 +86,10 @@ def run_prepared_review(
                 response["policy_review_complete"] and review_complete
                 and trace is not None and all(event["status"] in {"ok", "repeated"} for event in trace)
             )
+        if not review.report_change_risk:
+            # The risk is already applied to merge_recommendation; older clients
+            # reject unknown keys, so send the field only when asked for it.
+            response.pop("change_risk")
     else:
         response = {"review": reply}
 

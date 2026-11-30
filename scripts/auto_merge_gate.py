@@ -5,9 +5,13 @@ The model's merge_recommendation is advisory. This script makes the decision
 from conditions that can be checked without trusting the model:
 
 1. Cobra recommended "approve".
-2. Cobra reported no critical or high finding.
-3. The change is small and avoids files or diff features that need a human.
-4. The analyzed head SHA is still the PR's current head SHA.
+2. Cobra rated the change itself as low risk (independent of findings).
+3. Cobra reported no critical or high finding.
+4. The change is small and avoids files or diff features that need a human.
+5. The analyzed head SHA is still the PR's current head SHA.
+
+The model's risk rating can only make the decision stricter. The path and diff
+restrictions apply whatever the model says.
 
 The snapshot check proves only that every changed file was available to Cobra's
 tools. The summary also reports, for information, how much of each file the
@@ -32,6 +36,8 @@ from typing import Any
 
 SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 APPROVE = "approve"
+LOW_RISK = "low"
+KNOWN_RISKS = {"low", "medium", "high"}
 BLOCKING_SEVERITIES = {"critical", "high"}
 KNOWN_SEVERITIES = {"critical", "high", "medium", "low"}
 OPT_OUT_LABEL = "cobra:no-auto-merge"
@@ -208,6 +214,7 @@ def evaluate(
 
     checks = [
         check_recommendation(cobra_response),
+        check_change_risk(cobra_response),
         check_findings(cobra_response),
         *check_complexity(pr_data, diff, snapshot, max_files, max_changed_lines),
         check_head_sha(head_sha if valid_head else None, current_head_sha),
@@ -231,6 +238,15 @@ def check_recommendation(cobra_response: dict[str, Any]) -> Check:
     }:
         return Check("recommendation", False, f"Cobra recommended {recommendation}.")
     return Check("recommendation", False, "Cobra returned no valid recommendation.")
+
+
+def check_change_risk(cobra_response: dict[str, Any]) -> Check:
+    risk = cobra_response.get("change_risk")
+    if risk == LOW_RISK:
+        return Check("change_risk", True, "Cobra rated the change as low risk.")
+    if isinstance(risk, str) and risk in KNOWN_RISKS:
+        return Check("change_risk", False, f"Cobra rated the change as {risk} risk.")
+    return Check("change_risk", False, "Cobra returned no valid change risk.")
 
 
 def check_findings(cobra_response: dict[str, Any]) -> Check:

@@ -177,3 +177,28 @@ def test_truncated_file_read_records_coverage_and_holds_policy():
     assert trace[0]["lines"] == [1, 1]
     assert result["policy_review_complete"] is False
     assert evaluate(**(data | {"review": result})).verdict is Verdict.NEEDS_HUMAN_REVIEW
+
+
+def test_risk_opt_in_preserves_mandatory_attestation_and_optional_hold():
+    data = candidate()
+    prepared = prepare_review({
+        "diff": data["diff"], "review_format": "github_review", "policy_review": True,
+        "report_change_risk": True, "repository": "example/project", "pr_number": 17,
+        "files": ["module.py"], "snapshot": data["snapshot"], "dependencies": "",
+    }, "example/project")
+    model_reply = {
+        "review": "Cobra review", "inline_findings": [],
+        "merge_recommendation": "approve", "change_risk": "high",
+    }
+    client = Mock()
+    client.chat.return_value = ChatResponse(
+        message=Message(role="assistant", content=json.dumps(model_reply)),
+    )
+
+    result = run_prepared_review(client, "test-model", prepared)
+    result.pop("agent_trace")
+
+    assert result["change_risk"] == "high"
+    assert result["merge_recommendation"] == "needs_human_review"
+    assert result["policy_review_complete"] is True
+    assert evaluate(**(data | {"review": result})).verdict is Verdict.PASS

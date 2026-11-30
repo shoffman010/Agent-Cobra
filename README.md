@@ -197,18 +197,25 @@ these conditions must hold:
    inline finding during validation (an invalid line reference, a duplicate),
    it changes `approve` to `needs_human_review`, because the dropped finding may
    have been critical.
-2. No remaining inline finding is `critical` or `high`, and every finding has a known severity.
-3. The change is simple: the PR is not a draft and has no `cobra:no-auto-merge`
+2. Cobra rated the change itself as `change_risk: "low"`. Finding no problem
+   is not the same as a safe change: a typo fix is low risk, a business logic
+   change medium, and an authentication or merge-automation change high, even
+   with no finding. A missing or unknown value counts as `high`, and the server
+   also turns `approve` into `needs_human_review` for any risk above `low`.
+   This rating can only make the decision stricter; the path and diff
+   restrictions below apply whatever the model says.
+3. No remaining inline finding is `critical` or `high`, and every finding has a known severity.
+4. The change is simple: the PR is not a draft and has no `cobra:no-auto-merge`
    label; it changes at most 10 files and 200 lines; it touches no CI, scripts,
    dependency, lock, environment or agent prompt files; it deletes, renames,
    copies, or changes the mode of no file and has no binary, symlink or
    submodule changes; and every changed file is in the snapshot available to
    Cobra's tools.
-4. Cobra published a mandatory `cobra-policy` PASS for this head and GitHub
+5. Cobra published a mandatory `cobra-policy` PASS for this head and GitHub
    permits the merge under its required checks.
-5. The PR head is still the analyzed commit. The gate compares SHAs, and
+6. The PR head is still the analyzed commit. The gate compares SHAs, and
    `gh pr merge --match-head-commit` pins the merge to that commit.
-6. Branch protection allows the merge. Cobra never uses `--admin`, so required
+7. Branch protection allows the merge. Cobra never uses `--admin`, so required
    approvals and other rules still apply.
 
 The coverage table records what was available and what the agent received.
@@ -238,9 +245,10 @@ To turn it on for a repository:
 
 Add the `cobra:no-auto-merge` label to keep a PR out of auto-merge. A merge
 made with the workflow's `GITHUB_TOKEN` does not start `push` workflows on the
-default branch. Restart the host after updating so it can report review completeness. Use
-`make install-ci` to install the workflow and its policy scripts in a target
-repository.
+default branch. Restart the host after updating so it can report review
+completeness and change risk. Use `make install-ci` to install the updated
+workflow and scripts in a target repository. The workflow requests both
+fields explicitly. A host that omits either field cannot authorize auto-merge.
 
 ### Test a review through the host
 

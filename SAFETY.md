@@ -80,3 +80,9 @@ review incomplete and downgrades an optional `approve` recommendation to
 `needs_human_review`. The optional gate summary reports snapshot availability
 and file lines returned in the tool trace. Those counts describe context
 coverage. They cannot verify the model's analysis.
+
+The model's `change_risk` rating applies to optional auto-merge. Missing or
+unknown risk is treated as high. An approval recommendation with any risk
+above low is downgraded to `needs_human_review`. The field is returned only
+when the caller sets `report_change_risk: true`, so existing publishers can
+continue to use the original response shape.

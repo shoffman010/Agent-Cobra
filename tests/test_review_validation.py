@@ -89,12 +89,18 @@ class ParseReviewTests(unittest.TestCase):
                 "review": "The PR contains a logic regression.",
                 "inline_findings": [],
                 "merge_recommendation": "needs_human_review",
+                "change_risk": "high",
             },
         )
 
     def test_valid_merge_recommendation_is_preserved(self):
         content = json.dumps(
-            {"review": "Rename only.", "inline_findings": [], "merge_recommendation": "approve"}
+            {
+                "review": "Rename only.",
+                "inline_findings": [],
+                "merge_recommendation": "approve",
+                "change_risk": "low",
+            }
         )
 
         result = parse_review(content, self.changed_files, self.line_references)
@@ -107,6 +113,7 @@ class ParseReviewTests(unittest.TestCase):
                 "review": "Review.",
                 "inline_findings": findings,
                 "merge_recommendation": recommendation,
+                "change_risk": "low",
             }
         )
         return parse_review(content, self.changed_files, self.line_references)
@@ -137,6 +144,54 @@ class ParseReviewTests(unittest.TestCase):
         result = self.recommend([self.finding(severity="low")], "approve")
 
         self.assertEqual(result["merge_recommendation"], "approve")
+
+    def test_change_risk_other_than_low_turns_approve_into_human_review(self):
+        for risk in ("medium", "high"):
+            with self.subTest(risk=risk):
+                content = json.dumps({
+                    "review": "No problems found.",
+                    "inline_findings": [],
+                    "merge_recommendation": "approve",
+                    "change_risk": risk,
+                })
+                result = parse_review(content, self.changed_files, self.line_references)
+
+                self.assertEqual(result["merge_recommendation"], "needs_human_review")
+                self.assertEqual(result["change_risk"], risk)
+
+    def test_missing_or_invalid_change_risk_is_high(self):
+        for value in (None, "LOW", "none", 1, ["low"]):
+            with self.subTest(value=value):
+                review = {"review": "Review.", "inline_findings": [], "merge_recommendation": "approve"}
+                if value is not None:
+                    review["change_risk"] = value
+                result = parse_review(json.dumps(review), self.changed_files, self.line_references)
+
+                self.assertEqual(result["change_risk"], "high")
+                self.assertEqual(result["merge_recommendation"], "needs_human_review")
+
+    def test_low_risk_keeps_approve(self):
+        content = json.dumps({
+            "review": "Rename only.",
+            "inline_findings": [],
+            "merge_recommendation": "approve",
+            "change_risk": "low",
+        })
+        result = parse_review(content, self.changed_files, self.line_references)
+
+        self.assertEqual(result["merge_recommendation"], "approve")
+        self.assertEqual(result["change_risk"], "low")
+
+    def test_low_risk_never_upgrades_a_stricter_recommendation(self):
+        content = json.dumps({
+            "review": "Bug.",
+            "inline_findings": [],
+            "merge_recommendation": "request_changes",
+            "change_risk": "low",
+        })
+        result = parse_review(content, self.changed_files, self.line_references)
+
+        self.assertEqual(result["merge_recommendation"], "request_changes")
 
     def test_invalid_merge_recommendation_falls_back_to_human_review(self):
         for value in ("APPROVE", "merge", ["approve"], None, True):

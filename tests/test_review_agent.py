@@ -382,6 +382,33 @@ def test_api_without_snapshot_works_as_before(llm, post_json):
     assert "tools" not in llm.chat.call_args.kwargs
 
 
+def test_api_returns_change_risk_only_when_requested(llm, post_json):
+    answer = {
+        "review": "Fine.", "inline_findings": [],
+        "merge_recommendation": "approve", "change_risk": "high",
+    }
+    llm.chat.return_value = says(json.dumps(answer))
+
+    _, old_client = post_json("/review", TOKEN, github_review_payload())
+    _, new_client = post_json("/review", TOKEN, github_review_payload(report_change_risk=True))
+
+    # Older publishers reject unknown keys, but still get the stricter recommendation.
+    assert json.loads(old_client) == {
+        "review": "Fine.", "inline_findings": [], "merge_recommendation": "needs_human_review",
+    }
+    assert json.loads(new_client) == {
+        "review": "Fine.", "inline_findings": [],
+        "merge_recommendation": "needs_human_review", "change_risk": "high",
+    }
+
+
+@pytest.mark.parametrize("flag", ["true", 1, None, []])
+def test_api_rejects_an_invalid_change_risk_flag(llm, post_json, flag):
+    status, _ = post_json("/review", TOKEN, github_review_payload(report_change_risk=flag))
+    assert status == 400
+    llm.chat.assert_not_called()
+
+
 def test_api_rejects_an_invalid_snapshot(llm, post_json):
     status, _ = post_json("/review", TOKEN, github_review_payload(snapshot={"files": {"../x": "y"}}))
     assert status == 400

@@ -71,6 +71,10 @@ def run_prepared_review(
         response = parse_review(reply, review.changed_files, review.line_references)
         if response is None:
             raise ReviewFailure("Ollama returned invalid review JSON")
+        if not review.report_change_risk:
+            # The risk is already applied to merge_recommendation; older clients
+            # reject unknown keys, so send the field only when asked for it.
+            response.pop("change_risk")
     else:
         response = {"review": reply}
 

@@ -1,8 +1,8 @@
 """Disposable demo: a caller requires an iterable, including when empty."""
 
 
-def load_demo_items() -> list[str] | None:
-    return None
+def load_demo_items() -> list[str]:
+    return []
 
 
 def render_demo_report() -> list[str]:

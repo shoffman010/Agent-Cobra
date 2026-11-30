@@ -8,11 +8,11 @@ make network requests and never receives or uses a GitHub token.
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import re
 import sys
 from pathlib import Path
+from runpy import run_path
 from typing import Any
 
 CATEGORIES = {
@@ -39,10 +39,13 @@ EXPECTED_FINDING_KEYS = {
     "side",
 }
 
-HUNK_HEADER_RE = re.compile(
-    r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
-    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
-)
+_SOURCE = Path(__file__).resolve().parents[1] / "src" / "agent_cobra"
+_integrity = run_path(str(_SOURCE / "review_integrity.py"))
+strict_json_loads = _integrity["strict_json_loads"]
+valid_text = _integrity["valid_text"]
+valid_integrity = _integrity["valid_integrity"]
+integrity_complete = _integrity["integrity_complete"]
+_annotate_diff = run_path(str(_SOURCE / "review" / "diff_parser.py"))["annotate_diff"]
 SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
@@ -158,6 +161,31 @@ def build_github_review_payload(
             }
         )
 
+    attestation = cobra_data.get("review_integrity")
+    contradictory = cobra_data.get("merge_recommendation") == "approve" and (
+        cobra_data.get("change_risk") != "low"
+        or any(finding.get("severity") in ("critical", "high")
+               for finding in findings if isinstance(finding, dict))
+    )
+    missing_advice = "merge_recommendation" not in cobra_data or "change_risk" not in cobra_data
+    if not integrity_complete(cobra_data) or warnings or contradictory or missing_advice:
+        state = attestation["state"] if attestation is not None else "unverified"
+        reasons = list(attestation["reasons"]) if attestation is not None else []
+        if warnings:
+            state = "degraded"
+            reasons.append("publication_discarded_findings")
+        if contradictory:
+            state = "degraded"
+            reasons.append("approval_conflicts_with_review")
+        if missing_advice and state == "complete":
+            reasons.append("missing_merge_recommendation_or_risk")
+        if state == "complete":
+            state = "unverified"
+        detail = f" ({', '.join(reasons)})" if reasons else ""
+        review_text = f"**Human review required. Review integrity: {state}{detail}.**\n\n{review_text}"
+    elif cobra_data.get("merge_recommendation") != "approve":
+        review_text = f"**Human review required by Cobra's recommendation.**\n\n{review_text}"
+
     payload = {
         "commit_id": head_sha,
         "event": "COMMENT",
@@ -170,32 +198,36 @@ def build_github_review_payload(
 def _load_json(path: Path, label: str) -> Any:
     try:
         with path.open("r", encoding="utf-8") as file:
-            return json.load(file)
+            return strict_json_loads(file.read())
     except OSError as exc:
         raise ReviewPreparationError(f"Cannot read {label}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise ReviewPreparationError(f"Invalid JSON in {label}: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ReviewPreparationError(f"Invalid JSON in {label}") from exc
 
 
 def _validate_overall_response(cobra_data: object) -> tuple[str, list[Any]]:
     if not isinstance(cobra_data, dict):
         raise ReviewPreparationError("Cobra response must be a JSON object")
 
-    # merge_recommendation and change_risk are optional and only read by
-    # scripts/auto_merge_gate.py.
     keys = set(cobra_data)
-    if not REQUIRED_RESPONSE_KEYS <= keys or not keys <= REQUIRED_RESPONSE_KEYS | {
-        "merge_recommendation", "change_risk"
-    }:
-        raise ReviewPreparationError(
-            "Cobra response must contain 'review' and 'inline_findings', "
-            "and optionally 'merge_recommendation' and 'change_risk'"
-        )
+    optional = {"merge_recommendation", "change_risk", "review_integrity", "policy_review_complete"}
+    if not REQUIRED_RESPONSE_KEYS <= keys <= REQUIRED_RESPONSE_KEYS | optional:
+        raise ReviewPreparationError("Cobra response contains missing or unexpected fields")
+    if "review_integrity" in cobra_data and not valid_integrity(cobra_data["review_integrity"]):
+        raise ReviewPreparationError("Cobra response contains invalid integrity metadata")
+    if "policy_review_complete" in cobra_data and type(cobra_data["policy_review_complete"]) is not bool:
+        raise ReviewPreparationError("Cobra response contains an invalid completion flag")
+    if "merge_recommendation" in cobra_data and cobra_data["merge_recommendation"] not in (
+        "approve", "needs_human_review", "request_changes",
+    ):
+        raise ReviewPreparationError("Cobra response contains an invalid merge recommendation")
+    if "change_risk" in cobra_data and cobra_data["change_risk"] not in ("low", "medium", "high"):
+        raise ReviewPreparationError("Cobra response contains an invalid change risk")
 
     review = cobra_data.get("review")
     findings = cobra_data.get("inline_findings")
 
-    if not isinstance(review, str) or not review.strip() or len(review) > 5000:
+    if not valid_text(review, 5000):
         raise ReviewPreparationError("Cobra response contains an invalid review body")
     if not isinstance(findings, list) or len(findings) > 20:
         raise ReviewPreparationError("Cobra response contains an invalid inline_findings array")
@@ -217,6 +249,8 @@ def _get_changed_file_paths(pr_data: object) -> set[str]:
         path = item.get("path") if isinstance(item, dict) else item
         if not isinstance(path, str) or not path or len(path) > 1000:
             raise ReviewPreparationError("PR metadata contains an invalid file path")
+        if path in paths:
+            raise ReviewPreparationError("PR metadata contains a duplicate file path")
         paths.add(path)
     return paths
 
@@ -233,11 +267,9 @@ def _finding_problem(
 
     for key, limit in (("title", 120), ("message", 2000), ("suggestion", 1000)):
         value = finding.get(key)
-        if not isinstance(value, str) or len(value) > limit:
+        if not valid_text(value, limit, allow_blank=key == "suggestion"):
             return f"{key} is not a valid string"
 
-    if not finding["title"].strip() or not finding["message"].strip():
-        return "title or message is empty"
     category = finding.get("category")
     if not isinstance(category, str) or category not in CATEGORIES:
         return "category is not supported"
@@ -287,108 +319,24 @@ def _format_inline_comment(finding: dict[str, Any]) -> str:
 
 
 def parse_changed_diff_lines(diff: str) -> dict[str, dict[str, set[int]]]:
-    """Return changed absolute line numbers grouped by path and diff side.
-
-    RIGHT contains added lines in the new file. LEFT contains deleted lines
-    in the old file. Context lines are intentionally excluded: Cobra inline
-    findings must point to an actual changed line.
-    """
-    changed: dict[str, dict[str, set[int]]] = {}
-
-    old_path: str | None = None
-    current_path: str | None = None
-    old_line = new_line = 0
-    old_remaining = new_remaining = 0
-
-    for raw_line in diff.splitlines():
-        line = raw_line.rstrip("\r")
-
-        # A new file section always resets any state from the previous file.
-        if line.startswith("diff --git "):
-            old_path = None
-            current_path = None
-            old_remaining = new_remaining = 0
-            continue
-
-        # Process hunk content before looking at file headers: added source
-        # code itself can legitimately start with strings such as "+++ ".
-        if old_remaining > 0 or new_remaining > 0:
-            if line.startswith("\\"):
-                # For example: \ No newline at end of file
-                continue
-
-            if line.startswith("+"):
-                if current_path is not None:
-                    changed.setdefault(current_path, {"LEFT": set(), "RIGHT": set()})[
-                        "RIGHT"
-                    ].add(new_line)
-                new_line += 1
-                new_remaining -= 1
-            elif line.startswith("-"):
-                if current_path is not None:
-                    changed.setdefault(current_path, {"LEFT": set(), "RIGHT": set()})[
-                        "LEFT"
-                    ].add(old_line)
-                old_line += 1
-                old_remaining -= 1
-            elif line.startswith(" "):
-                old_line += 1
-                new_line += 1
-                old_remaining -= 1
-                new_remaining -= 1
-            else:
-                # Malformed or unsupported hunk content. Do not infer a line
-                # number from it; a subsequent file header resets the parser.
-                continue
-
-            old_remaining = max(old_remaining, 0)
-            new_remaining = max(new_remaining, 0)
-            continue
-
-        if line.startswith("--- "):
-            old_path = _decode_git_header_path(line[4:])
-            continue
-
-        if line.startswith("+++ "):
-            new_path = _decode_git_header_path(line[4:])
-            # Deleted files have no new path; their comments use the old path.
-            current_path = new_path if new_path is not None else old_path
-            continue
-
-        match = HUNK_HEADER_RE.match(line)
-        if match:
-            old_line = int(match.group("old_start"))
-            new_line = int(match.group("new_start"))
-            old_remaining = int(match.group("old_count") or 1)
-            new_remaining = int(match.group("new_count") or 1)
-
+    """Use the same strict Git coordinate parser as the model prompt."""
+    try:
+        _, references = _annotate_diff(diff)
+    except (ValueError, RecursionError) as exc:
+        raise ReviewPreparationError("Invalid or incomplete PR diff") from exc
+    changed = {}
+    for (path, _), (line, side) in references.items():
+        changed.setdefault(path, {"LEFT": set(), "RIGHT": set()})[side].add(line)
     return changed
 
 
-def _decode_git_header_path(value: str) -> str | None:
-    """Decode a path from a unified diff ---/+++ header."""
-    value = value.rstrip("\r\n")
-    if value == "/dev/null":
-        return None
-
-    if value.startswith('"'):
-        try:
-            decoded = ast.literal_eval(value)
-        except (SyntaxError, ValueError):
-            return None
-        if not isinstance(decoded, str):
-            return None
-        value = decoded
-    else:
-        # Git normally quotes paths containing tabs/control characters. The
-        # unquoted form can still have a tab-separated timestamp suffix.
-        value = value.split("\t", 1)[0]
-
-    if value == "/dev/null":
-        return None
-    if value.startswith("a/") or value.startswith("b/"):
-        value = value[2:]
-    return value or None
+def diff_matches_metadata(changed: dict[str, dict[str, set[int]]], metadata: dict) -> bool:
+    """Check trusted PR counts so a diff missing whole hunks cannot pass."""
+    return all(
+        type(metadata.get(key)) is int
+        and metadata[key] == sum(len(sides[side]) for sides in changed.values())
+        for key, side in (("additions", "RIGHT"), ("deletions", "LEFT"))
+    )
 
 
 class ReviewPreparationError(ValueError):

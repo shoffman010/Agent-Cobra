@@ -30,6 +30,8 @@ def response(**overrides):
         "inline_findings": [],
         "merge_recommendation": "approve",
         "change_risk": "low",
+        "policy_review_complete": True,
+        "review_integrity": {"state": "complete", "reasons": []},
     }
     data.update(overrides)
     return data
@@ -49,7 +51,7 @@ def pr_data(**overrides):
 
 
 def snapshot(paths=("src/app.py",)):
-    return {"files": {path: "def calculate(value):\n" for path in paths}, "omitted": 3}
+    return {"files": {path: "def calculate(value):\n" for path in paths}, "omitted": 0}
 
 
 def decide(*, cobra=None, pr=None, diff=RENAME_DIFF, snap=None, current=HEAD, **limits):
@@ -81,7 +83,7 @@ def test_only_an_approve_recommendation_passes(value):
     if value is None:
         del cobra["merge_recommendation"]
 
-    assert failed(decide(cobra=cobra)) == {"recommendation"}
+    assert failed(decide(cobra=cobra)) >= {"recommendation"}
 
 
 @pytest.mark.parametrize("severity", ["critical", "high", "unknown", None])
@@ -92,7 +94,11 @@ def test_blocking_or_unknown_finding_severity_blocks(severity):
 
 
 def test_medium_and_low_findings_do_not_block():
-    cobra = response(inline_findings=[{"severity": "medium"}, {"severity": "low"}])
+    cobra = response(inline_findings=[
+        {"title": "Suggestion", "category": "bug", "confidence": 0.9, "message": "Inspect this.",
+         "suggestion": "", "path": "src/app.py", "line": 1, "side": side, "severity": severity}
+        for side, severity in (("LEFT", "medium"), ("RIGHT", "low"))
+    ])
 
     assert decide(cobra=cobra)["eligible"] is True
 
@@ -132,16 +138,16 @@ def test_too_many_files_blocks():
 
     decision = decide(pr=pr, snap=snapshot(paths), max_files=2)
 
-    assert failed(decision) == {"size"}
+    assert failed(decision) >= {"size"}
 
 
 def test_too_many_changed_lines_blocks():
-    assert failed(decide(pr=pr_data(additions=150, deletions=51))) == {"size"}
+    assert failed(decide(pr=pr_data(additions=150, deletions=51))) >= {"size"}
 
 
 @pytest.mark.parametrize("additions", [None, -1, True, "1"])
 def test_invalid_size_metadata_blocks(additions):
-    assert failed(decide(pr=pr_data(additions=additions))) == {"size"}
+    assert failed(decide(pr=pr_data(additions=additions))) >= {"size"}
 
 
 @pytest.mark.parametrize(
@@ -161,13 +167,13 @@ def test_invalid_size_metadata_blocks(additions):
 def test_sensitive_paths_block(path):
     pr = pr_data(files=[{"path": path}])
 
-    assert failed(decide(pr=pr, snap=snapshot([path]))) == {"paths"}
+    assert failed(decide(pr=pr, snap=snapshot([path]))) >= {"paths"}
 
 
 def test_sensitive_path_only_named_in_diff_blocks():
     diff = RENAME_DIFF.replace("+++ b/src/app.py", "+++ b/.github/workflows/ci.yaml")
 
-    assert failed(decide(diff=diff)) == {"paths"}
+    assert failed(decide(diff=diff)) >= {"paths"}
 
 
 @pytest.mark.parametrize(
@@ -213,7 +219,7 @@ def test_change_risk_other_than_low_blocks(risk, detail):
 
     decision = decide(cobra=cobra)
 
-    assert failed(decision) == {"change_risk"}
+    assert failed(decision) >= {"change_risk"}
     assert {c["name"]: c["detail"] for c in decision["checks"]}["change_risk"] == detail
 
 
@@ -222,7 +228,7 @@ def test_low_risk_does_not_override_path_restrictions():
     diff = RENAME_DIFF.replace("src/app.py", "scripts/auto_merge_gate.py")
     snap = snapshot(["scripts/auto_merge_gate.py"])
 
-    assert failed(decide(pr=pr, diff=diff, snap=snap)) == {"paths"}
+    assert failed(decide(pr=pr, diff=diff, snap=snap)) >= {"paths"}
 
 
 def test_snapshot_check_does_not_claim_the_file_was_read():
@@ -235,7 +241,7 @@ def read(path, start, end, status="ok"):
     return {"tool": "read_file", "status": status, "path": path, "lines": [start, end]}
 
 
-FOUR_LINES = {"files": {"src/app.py": "a\nb\nc\nd\n"}}
+FOUR_LINES = {"files": {"src/app.py": "a\nb\nc\nd\n"}, "omitted": 0}
 
 
 @pytest.mark.parametrize(

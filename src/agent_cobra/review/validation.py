@@ -7,15 +7,18 @@ import logging
 import re
 from collections.abc import Mapping
 
+from ..review_integrity import integrity, strict_json_loads, valid_text
 from .schema import (
     BASE_FINDING_PROPERTIES,
     CHANGE_RISKS,
     DEFAULT_CHANGE_RISK,
     DEFAULT_MERGE_RECOMMENDATION,
     MERGE_RECOMMENDATIONS,
+    REVIEW_SCHEMA,
+    SEVERITIES,
 )
 
-logger = logging.getLogger(__name__)
+LOGGER = logging.getLogger(__name__)
 
 _LINE_REF_RE = re.compile(r"^[LR][1-9][0-9]*$")
 _STRING_LIMITS = {
@@ -25,8 +28,12 @@ _STRING_LIMITS = {
 }
 _CATEGORIES = set(BASE_FINDING_PROPERTIES["category"]["enum"])
 _SEVERITIES = set(BASE_FINDING_PROPERTIES["severity"]["enum"])
-_REQUIRED_KEYS = {"review", "inline_findings"}
-_OPTIONAL_KEYS = {"merge_recommendation", "change_risk"}
+_CORE_KEYS = {"review", "inline_findings"}
+_ALLOWED_KEYS = set(REVIEW_SCHEMA["required"])
+
+
+class InvalidReview(ValueError):
+    """Invalid model output with a bounded diagnostic code."""
 
 
 def parse_review(
@@ -36,121 +43,109 @@ def parse_review(
     *,
     report_completeness: bool = False,
 ) -> dict | None:
-    """Parse LLM JSON, drop invalid inline findings, and normalize valid ones.
-
-    An invalid top-level response is rejected. An invalid individual finding is
-    skipped so that a useful overall review is not lost just because the model
-    referenced a line that is not present in the diff.
-
-    A skipped finding may have been critical, and the auto-merge gate only sees
-    the findings that remain. So when any finding is skipped, an "approve"
-    recommendation is downgraded to "needs_human_review".
-
-    Finding no problem is not the same as a low-risk change. An "approve" for a
-    change the model rated medium or high risk is also downgraded, so every client
-    gets the stricter outcome, whether or not it reads "change_risk" itself.
-    """
-    envelope = parse_review_envelope(content)
-    if envelope is None:
+    """Compatibility entry point for consumers that only need the review or None."""
+    try:
+        response = validate_review(content, changed_files, line_references)
+    except InvalidReview:
         return None
-    review_text, findings, merge_recommendation, change_risk = envelope
-
-    valid_findings: list[dict] = []
-    seen_coordinates: set[tuple[str, int, str]] = set()
-    rejected = 0
-
-    for index, finding in enumerate(findings):
-        normalized = _normalize_finding(finding, changed_files, line_references)
-        if normalized is None:
-            logger.warning("Skipping invalid inline finding at index %d", index)
-            rejected += 1
-            continue
-
-        coordinate = (
-            normalized["path"],
-            normalized["line"],
-            normalized["side"],
-        )
-        if coordinate in seen_coordinates:
-            logger.warning(
-                "Skipping duplicate inline finding for %s at %s %d",
-                coordinate[0],
-                coordinate[2],
-                coordinate[1],
-            )
-            # A duplicate can carry a higher severity than the finding that was kept.
-            rejected += 1
-            continue
-
-        seen_coordinates.add(coordinate)
-        valid_findings.append(normalized)
-
-    if rejected and merge_recommendation == "approve":
-        logger.warning(
-            "%d inline finding(s) were skipped; recommendation changed to needs_human_review",
-            rejected,
-        )
-        merge_recommendation = "needs_human_review"
-
-    if change_risk != "low" and merge_recommendation == "approve":
-        logger.warning("Change risk is %s; recommendation changed to needs_human_review", change_risk)
-        merge_recommendation = "needs_human_review"
-
-    response = {
-        "review": review_text,
-        "inline_findings": valid_findings,
-        "merge_recommendation": merge_recommendation,
-        "change_risk": change_risk,
-    }
     if report_completeness:
-        response["policy_review_complete"] = rejected == 0
+        response["policy_review_complete"] = response["review_integrity"]["state"] == "complete"
+    else:
+        response.pop("review_integrity")
     return response
 
 
-def parse_review_envelope(content: str) -> tuple[str, list, str, str] | None:
-    """Decode the review object before validating individual findings and line references.
+def validate_review(
+    content: str,
+    changed_files: set[str],
+    line_references: Mapping[tuple[str, str], tuple[int, str]],
+) -> dict:
+    """Retain valid findings and withhold approval whenever any part is unreliable."""
+    review = _decode_envelope(content)
+    reasons = []
+    recommendation = review.get("merge_recommendation")
+    if not isinstance(recommendation, str) or recommendation not in MERGE_RECOMMENDATIONS:
+        reasons.append("invalid_merge_recommendation")
+        recommendation = DEFAULT_MERGE_RECOMMENDATION
+    risk = review.get("change_risk")
+    if not isinstance(risk, str) or risk not in CHANGE_RISKS:
+        reasons.append("invalid_change_risk")
+        risk = DEFAULT_CHANGE_RISK
 
-    The merge recommendation and change risk are advisory. A missing or unsupported
-    value falls back to the strictest outcome (human review, high risk) instead of
-    discarding an otherwise valid review.
-    """
+    findings = {}
+    for index, finding in enumerate(review["inline_findings"]):
+        normalized = _normalize_finding(finding, changed_files, line_references)
+        if normalized is None:
+            reason = _finding_rejection_reason(finding, changed_files, line_references)
+            LOGGER.warning("Skipping invalid inline finding at index %d (%s)", index, reason)
+            reasons.append(reason)
+            continue
+        coordinate = (normalized["path"], normalized["line"], normalized["side"])
+        previous = findings.get(coordinate)
+        if previous is not None:
+            LOGGER.warning("Resolving duplicate inline finding at index %d", index)
+            reasons.append("duplicate_finding_coordinate")
+            if SEVERITIES.index(previous["severity"]) <= SEVERITIES.index(normalized["severity"]):
+                continue
+        findings[coordinate] = normalized
+
+    if recommendation == "approve":
+        if any(finding["severity"] in {"critical", "high"} for finding in findings.values()):
+            reasons.append("approval_conflicts_with_findings")
+        if risk != "low":
+            reasons.append("approval_conflicts_with_risk")
+        if reasons:
+            recommendation = "needs_human_review"
+
+    return {
+        "review": review["review"],
+        "inline_findings": list(findings.values()),
+        "merge_recommendation": recommendation,
+        "change_risk": risk,
+        "review_integrity": integrity("degraded" if reasons else "complete", *reasons),
+    }
+
+
+def has_review_envelope(content: str) -> bool:
     try:
-        review = json.loads(content)
+        _decode_envelope(content)
+    except InvalidReview:
+        return False
+    return True
+
+
+def _decode_envelope(content: str) -> dict:
+    if not isinstance(content, str) or not content.strip():
+        raise InvalidReview("empty_model_output")
+    try:
+        review = strict_json_loads(content)
     except (json.JSONDecodeError, RecursionError):
-        return None
+        raise InvalidReview("invalid_model_json") from None
+    except ValueError as error:
+        code = str(error)
+        if code not in {"duplicate_json_key", "non_finite_json_number"}:
+            code = "invalid_model_json"
+        raise InvalidReview(code) from None
 
-    if not isinstance(review, dict):
-        return None
-
-    keys = set(review)
-    if not _REQUIRED_KEYS <= keys or not keys <= _REQUIRED_KEYS | _OPTIONAL_KEYS:
-        return None
-
-    review_text = review.get("review")
-    findings = review.get("inline_findings")
-
-    if (
-        not isinstance(review_text, str)
-        or not review_text.strip()
-        or len(review_text) > 5000
-    ):
-        return None
-
+    if not isinstance(review, dict) or not _CORE_KEYS <= review.keys() <= _ALLOWED_KEYS:
+        raise InvalidReview("invalid_model_schema")
+    if not valid_text(review["review"], 5000):
+        raise InvalidReview("invalid_model_schema")
+    findings = review["inline_findings"]
     if not isinstance(findings, list) or len(findings) > 20:
-        return None
+        raise InvalidReview("invalid_model_schema")
+    return review
 
-    merge_recommendation = review.get("merge_recommendation")
-    if (
-        not isinstance(merge_recommendation, str)
-        or merge_recommendation not in MERGE_RECOMMENDATIONS
-    ):
-        merge_recommendation = DEFAULT_MERGE_RECOMMENDATION
 
-    change_risk = review.get("change_risk")
-    if not isinstance(change_risk, str) or change_risk not in CHANGE_RISKS:
-        change_risk = DEFAULT_CHANGE_RISK
-
-    return review_text, findings, merge_recommendation, change_risk
+def _finding_rejection_reason(finding: object, changed_files: set[str], line_references: Mapping) -> str:
+    if not isinstance(finding, dict):
+        return "invalid_finding_schema"
+    path, line_ref = finding.get("path"), finding.get("line_ref")
+    if not isinstance(path, str) or path not in changed_files:
+        return "invalid_finding_path"
+    if not isinstance(line_ref, str) or (path, line_ref) not in line_references:
+        return "invalid_finding_coordinate"
+    return "invalid_finding_schema"
 
 
 def _normalize_finding(
@@ -168,11 +163,8 @@ def _normalize_finding(
 
     for key, maximum in _STRING_LIMITS.items():
         value = finding.get(key)
-        if not isinstance(value, str) or len(value) > maximum:
+        if not valid_text(value, maximum, allow_blank=key == "suggestion"):
             return None
-
-    if not finding["title"].strip() or not finding["message"].strip():
-        return None
 
     # Check the type first: unhashable values (lists, dicts) would raise
     # TypeError on set membership and abort the whole review.
@@ -193,12 +185,7 @@ def _normalize_finding(
         return None
 
     path = finding.get("path")
-    if (
-        not isinstance(path, str)
-        or not path
-        or len(path) > 1000
-        or path not in changed_files
-    ):
+    if not valid_text(path, 1000) or path not in changed_files:
         return None
 
     line_ref = finding.get("line_ref")
@@ -211,6 +198,8 @@ def _normalize_finding(
 
     line, side = coordinates
     if type(line) is not int or line < 1 or side not in {"LEFT", "RIGHT"}:
+        return None
+    if line_ref != f"{side[0]}{line}":
         return None
 
     normalized = dict(finding)

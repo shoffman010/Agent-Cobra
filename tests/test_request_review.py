@@ -121,3 +121,21 @@ def test_workflow_holds_only_diffs_over_the_api_limit(monkeypatch, capsys, extra
     else:
         submit.assert_called_once()
         assert result == submit.return_value
+
+
+@pytest.mark.parametrize("body", [
+    b'{"job_id":"first","job_id":"second"}',
+    b'{"job_id": NaN}',
+    b'{"job_id": Infinity}',
+    b'{"job_id": 1e999}',
+    b'{"job_id":',
+])
+def test_http_transport_rejects_ambiguous_or_incomplete_backend_json(monkeypatch, body):
+    connection = Mock()
+    connection.getresponse.return_value.status = 202
+    connection.getresponse.return_value.read.return_value = body
+    monkeypatch.setattr(request_review.http.client, "HTTPSConnection", lambda *args, **kwargs: connection)
+    with pytest.raises(request_review.ReviewClientError) as error:
+        request_review.send_request(BASE_URL, TOKEN, "POST", JOBS_PATH, (202,), b'{}')
+    assert error.value.integrity == {"state": "invalid", "reasons": ["invalid_backend_json"]}
+    connection.close.assert_called_once()

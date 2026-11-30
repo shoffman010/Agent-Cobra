@@ -17,6 +17,11 @@ MAX_RESPONSE_BYTES = 400_000
 JOBS_PATH = "/review/jobs"
 LOCAL_API = "http://127.0.0.1:8080"
 LOCAL_MONITOR = "http://127.0.0.1:8081"
+_SOURCE = Path(__file__).resolve().parents[1] / "src" / "agent_cobra"
+_integrity = run_path(str(_SOURCE / "review_integrity.py"))
+strict_json_loads = _integrity["strict_json_loads"]
+integrity = _integrity["integrity"]
+valid_integrity = _integrity["valid_integrity"]
 
 
 def main() -> None:
@@ -28,6 +33,8 @@ def main() -> None:
     actions.add_argument("--resume", action="store_true", help="Resume local review submissions.")
     actions.add_argument("--hold-oversized-diff", action="store_true",
                          help="Return a human-review hold for diffs over the Cobra limit.")
+    actions.add_argument("--github-review", action="store_true",
+                         help="Return a human-review hold when automated review cannot complete.")
     args = parser.parse_args()
     base_url = os.getenv("COBRA_URL", "").strip() or LOCAL_API
     token = os.getenv("COBRA_TOKEN", "").strip()
@@ -39,33 +46,75 @@ def main() -> None:
         elif args.kill == "" or args.resume:
             result = control_local_reviews(token, resume=args.resume)
         else:
-            payload = json.load(sys.stdin)
-            result = oversized_diff_hold(payload) if args.hold_oversized_diff else None
+            payload = strict_json_loads(sys.stdin.read())
+            result = oversized_diff_hold(payload) if args.hold_oversized_diff or args.github_review else None
             if result is None:
-                result = request_review(
-                    base_url, token, payload,
-                    on_submit=lambda job_id: print(f"Cobra job ID: {job_id}", file=sys.stderr, flush=True),
-                )
+                try:
+                    result = request_review(
+                        base_url, token, payload,
+                        on_submit=lambda job_id: print(f"Cobra job ID: {job_id}", file=sys.stderr, flush=True),
+                    )
+                    if args.github_review:
+                        result = check_github_attestation(result)
+                except ReviewClientError as error:
+                    if not args.github_review:
+                        raise
+                    result = review_hold(str(error), error.integrity)
     except ValueError as error:
         raise SystemExit(str(error)) from None
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=True, allow_nan=False))
 
 
 def oversized_diff_hold(payload: object) -> dict | None:
     # Actions runs this script with -I and reads the limit from the trusted checkout.
-    policy = Path(__file__).resolve().parents[1] / "src/agent_cobra/review_limits.py"
-    limit = run_path(str(policy))["MAX_REVIEW_DIFF_CHARS"]
+    limit = run_path(str(_SOURCE / "review_limits.py"))["MAX_REVIEW_DIFF_CHARS"]
     diff = payload.get("diff") if isinstance(payload, dict) else None
     if not isinstance(diff, str) or len(diff) <= limit:
         return None
+    return review_hold(
+        f"Cobra skipped the automated review because the diff has {len(diff):,} characters "
+        f"and the limit is {limit:,}. Split it into smaller pull requests for automated review.",
+        integrity("degraded", "diff_exceeds_character_limit"),
+    )
+
+
+def check_github_attestation(result: dict) -> dict:
+    """Treat old and inconsistent host responses as useful only for humans."""
+    status = result.get("review_integrity")
+    reasons = []
+    if not valid_integrity(status):
+        reasons.append("missing_or_invalid_integrity")
+    elif status["state"] == "complete":
+        trace = result.get("agent_trace")
+        if not isinstance(trace, list) or any(
+            not isinstance(event, dict) or event.get("status") not in ("ok", "repeated")
+            for event in trace
+        ):
+            reasons.append("missing_or_incomplete_tool_trace")
+        if result.get("policy_review_complete") is not True:
+            reasons.append("inconsistent_review_attestation")
+    elif status["state"] in ("invalid", "failed"):
+        return review_hold("Cobra did not produce a usable review.", status)
+    elif result.get("merge_recommendation") == "approve" or result.get("policy_review_complete") is not False:
+        reasons.extend((*status["reasons"], "inconsistent_review_attestation"))
+
+    if not reasons:
+        return result
     return {
-        "review": (
-            f"Human review required. Cobra skipped the automated review because the diff has "
-            f"{len(diff):,} characters and the limit is {limit:,}. "
-            "Review the full change manually or split it into smaller pull requests."
-        ),
-        "inline_findings": [],
+        **result,
+        "merge_recommendation": "needs_human_review",
         "policy_review_complete": False,
+        "review_integrity": integrity("degraded", *reasons),
+    }
+
+
+def review_hold(message: str, status: dict) -> dict:
+    return {
+        "review": f"Human review required. {message}",
+        "inline_findings": [],
+        "merge_recommendation": "needs_human_review",
+        "policy_review_complete": False,
+        "review_integrity": status,
     }
 
 
@@ -74,14 +123,14 @@ def request_review(base_url: str, token: str, payload: dict, *, on_submit=None) 
     try:
         submitted = send_request(
             base_url, token, "POST", JOBS_PATH, (202,),
-            json.dumps(payload, ensure_ascii=False).encode(),
+            json.dumps(payload, ensure_ascii=True, allow_nan=False).encode(),
         )
     except (OSError, http.client.HTTPException):
-        raise ValueError("Could not submit a review to Cobra.") from None
+        raise ReviewClientError("Could not submit a review to Cobra.", "backend_unavailable") from None
 
     job_id = submitted.get("job_id")
     if not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}", job_id):
-        raise ValueError("Cobra returned an invalid review job ID.")
+        raise ReviewClientError("Cobra returned an invalid review job ID.", "invalid_job_id", state="invalid")
 
     if on_submit is not None:
         on_submit(job_id)
@@ -96,28 +145,40 @@ def request_review(base_url: str, token: str, payload: dict, *, on_submit=None) 
                 raise
             misses += 1
             if misses >= 3:
-                raise ValueError("Lost contact with Cobra while checking the review job.") from None
+                raise ReviewClientError(
+                    "Lost contact with Cobra while checking the review job.", "backend_unavailable",
+                ) from None
         else:
             misses = 0
             state = job.get("status")
             if state in ("cancelling", "cancelled"):
-                raise ValueError("Cobra review was cancelled.")
+                raise ReviewClientError("Cobra review was cancelled.", "review_cancelled")
             if state == "timed_out":
-                raise ValueError("Cobra review exceeded its host-side deadline.")
+                raise ReviewClientError(
+                    "Cobra review exceeded its host-side deadline.", "review_deadline_exceeded",
+                )
             if state == "failed":
                 detail = job.get("error")
                 if isinstance(detail, str) and detail in {
                     "Ollama request failed", "Ollama returned an empty response",
                     "Ollama returned invalid review JSON",
                 }:
-                    raise ValueError(f"Cobra review failed. {detail}.")
-                raise ValueError("Cobra review failed. Check the host.")
+                    message = f"Cobra review failed. {detail}."
+                else:
+                    message = "Cobra review failed. Check the host."
+                error = ReviewClientError(message, "backend_review_failed")
+                reported = job.get("review_integrity")
+                if valid_integrity(reported) and reported["state"] in ("invalid", "failed"):
+                    error.integrity = reported
+                raise error
             if state == "succeeded" and isinstance(job.get("result"), dict):
                 return job["result"]
             if state not in ("queued", "running"):
-                raise ValueError("Cobra returned an invalid review job status.")
+                raise ReviewClientError(
+                    "Cobra returned an invalid review job status.", "invalid_job_status", state="invalid",
+                )
         sleep(3)
-    raise ValueError("Cobra review did not finish within 12 minutes.")
+    raise ReviewClientError("Cobra review did not finish within 12 minutes.", "review_poll_timeout")
 
 
 def cancel_review(base_url: str, token: str, job_id: str) -> dict:
@@ -164,10 +225,19 @@ def send_request(
     finally:
         connection.close()
     if len(data) > MAX_RESPONSE_BYTES:
-        raise ValueError("Cobra returned a response that was too large.")
-    result = json.loads(data)
+        raise ReviewClientError(
+            "Cobra returned a response that was too large.", "backend_response_too_large", state="invalid",
+        )
+    try:
+        result = strict_json_loads(data)
+    except (ValueError, RecursionError):
+        raise ReviewClientError(
+            "Cobra returned invalid JSON.", "invalid_backend_json", state="invalid",
+        ) from None
     if not isinstance(result, dict):
-        raise ValueError("Cobra returned an unexpected response.")
+        raise ReviewClientError(
+            "Cobra returned an unexpected response.", "invalid_backend_response", state="invalid",
+        )
     return result
 
 
@@ -177,10 +247,16 @@ def job_path(job_id: str) -> str:
     return f"{JOBS_PATH}/{job_id}"
 
 
-class CobraHTTPError(ValueError):
+class ReviewClientError(ValueError):
+    def __init__(self, message: str, code: str, *, state: str = "failed") -> None:
+        super().__init__(message)
+        self.integrity = integrity(state, code)
+
+
+class CobraHTTPError(ReviewClientError):
     def __init__(self, method: str, status: int, path: str = JOBS_PATH) -> None:
         endpoint = JOBS_PATH if path.startswith(JOBS_PATH) else path
-        super().__init__(f"Cobra {method} {endpoint} returned HTTP {status}.")
+        super().__init__(f"Cobra {method} {endpoint} returned HTTP {status}.", f"backend_http_{status}")
         self.status = status
 
 

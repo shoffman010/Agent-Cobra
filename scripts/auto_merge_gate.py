@@ -34,6 +34,27 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .prepare_github_review import (
+        ReviewPreparationError,
+        build_github_review_payload,
+        diff_matches_metadata,
+        integrity_complete,
+        parse_changed_diff_lines,
+        strict_json_loads,
+    )
+else:
+    # The Actions entry point uses -I, which excludes even the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from prepare_github_review import (
+        ReviewPreparationError,
+        build_github_review_payload,
+        diff_matches_metadata,
+        integrity_complete,
+        parse_changed_diff_lines,
+        strict_json_loads,
+    )
+
 SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 APPROVE = "approve"
 LOW_RISK = "low"
@@ -213,9 +234,11 @@ def evaluate(
     valid_head = isinstance(head_sha, str) and bool(SHA_RE.fullmatch(head_sha))
 
     checks = [
+        Check("review_integrity", integrity_complete(cobra_response),
+              "Cobra must attest to a complete review with no integrity failures."),
         check_recommendation(cobra_response),
         check_change_risk(cobra_response),
-        check_findings(cobra_response),
+        check_findings(cobra_response, pr_data, diff),
         *check_complexity(pr_data, diff, snapshot, max_files, max_changed_lines),
         check_head_sha(head_sha if valid_head else None, current_head_sha),
     ]
@@ -249,7 +272,7 @@ def check_change_risk(cobra_response: dict[str, Any]) -> Check:
     return Check("change_risk", False, "Cobra returned no valid change risk.")
 
 
-def check_findings(cobra_response: dict[str, Any]) -> Check:
+def check_findings(cobra_response: dict[str, Any], pr_data: dict, diff: str) -> Check:
     findings = cobra_response.get("inline_findings")
     if not isinstance(findings, list):
         return Check("findings", False, "Inline findings are missing or invalid.")
@@ -266,6 +289,12 @@ def check_findings(cobra_response: dict[str, Any]) -> Check:
         return Check("findings", False, f"{blocking} critical or high finding(s).")
     if unknown:
         return Check("findings", False, f"{unknown} finding(s) with an unknown severity.")
+    try:
+        _, discarded = build_github_review_payload(cobra_response, pr_data, diff)
+    except ReviewPreparationError:
+        return Check("review_schema", False, "The review or its publication inputs are invalid.")
+    if discarded:
+        return Check("findings", False, "Publication would discard one or more findings.")
     return Check("findings", True, f"{len(findings)} finding(s), none critical or high.")
 
 
@@ -306,6 +335,14 @@ def check_complexity(
         else:
             checks.append(Check("paths", True, "No sensitive files changed."))
 
+    try:
+        counts = parse_changed_diff_lines(diff)
+        complete = paths is not None and set(counts) == set(paths) and diff_matches_metadata(counts, pr_data)
+    except ReviewPreparationError:
+        complete = False
+    if not complete:
+        checks.append(Check("diff_coverage", False, "The diff does not match the PR paths and line counts."))
+
     if structural:
         checks.append(Check("diff", False, "The diff " + ", ".join(structural) + "."))
     else:
@@ -343,6 +380,8 @@ def check_snapshot(snapshot: object, paths: list[str] | None) -> Check:
     files = snapshot.get("files") if isinstance(snapshot, dict) else None
     if not isinstance(files, dict) or paths is None:
         return Check("snapshot", False, "The review snapshot is missing or invalid.")
+    if type(snapshot.get("omitted")) is not int or snapshot["omitted"] != 0:
+        return Check("snapshot", False, "The review snapshot is incomplete or completeness is unknown.")
     missing = sum(1 for path in paths if not isinstance(files.get(path), str))
     if missing:
         return Check(
@@ -466,6 +505,8 @@ def changed_paths(pr_data: dict[str, Any]) -> list[str] | None:
         path = item.get("path") if isinstance(item, dict) else None
         if not isinstance(path, str) or not path or len(path) > 1000:
             return None
+        if path in paths:
+            return None
         paths.append(path)
     return paths
 
@@ -572,8 +613,8 @@ def table_cell(text: str) -> str:
 def load_json(path: Path, label: str) -> Any:
     try:
         with path.open("r", encoding="utf-8") as file:
-            return json.load(file)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            return strict_json_loads(file.read())
+    except (OSError, ValueError, RecursionError) as exc:
         raise GateInputError(f"cannot read {label}") from exc
 
 

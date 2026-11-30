@@ -10,7 +10,6 @@ from ollama import ChatResponse, Message
 
 from agent_cobra.review.request import prepare_review
 from agent_cobra.review.runner import run_prepared_review
-
 from scripts.merge_policy import STATUS, Verdict, evaluate, publication
 
 HEAD = "a" * 40
@@ -22,9 +21,13 @@ def candidate(path="module.py", content="answer = 42"):
     return {
         "review": {
             "review": "The PR updates the answer.", "inline_findings": [],
-            "merge_recommendation": "approve", "policy_review_complete": True,
+            "merge_recommendation": "approve", "change_risk": "low", "policy_review_complete": True,
+            "review_integrity": {"state": "complete", "reasons": []},
         },
-        "metadata": {"headRefOid": HEAD, "baseRefOid": BASE, "files": [{"path": path}]},
+        "metadata": {
+            "headRefOid": HEAD, "baseRefOid": BASE, "files": [{"path": path}],
+            "additions": 1, "deletions": 1,
+        },
         "snapshot": {"files": {path: content}, "omitted": 0},
         "diff": f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+{content}\n",
         "manifest": f":100644 100644 {BASE} {HEAD} M\0{path}\0".encode(),
@@ -67,6 +70,7 @@ def test_verified_environment_file_policy_violation_blocks():
 def test_policy_allows_removing_prohibited_environment_file():
     data = candidate(path=".env")
     data["snapshot"]["files"].clear()
+    data["metadata"]["additions"] = 0
     data["manifest"] = f":100644 000000 {BASE} {'0' * 40} D\0.env\0".encode()
     data["diff"] = "diff --git a/.env b/.env\n--- a/.env\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
     assert evaluate(**data).verdict is Verdict.PASS
@@ -79,10 +83,10 @@ def test_unverified_serious_finding_requires_human_review(severity):
     assert evaluate(**data).verdict is Verdict.NEEDS_HUMAN_REVIEW
 
 
-def test_low_severity_suggestion_and_model_recommendation_do_not_decide_policy():
+def test_low_severity_does_not_override_a_request_for_changes():
     data = candidate()
     data["review"].update(inline_findings=[finding("low")], merge_recommendation="request_changes")
-    assert evaluate(**data).verdict is Verdict.PASS
+    assert evaluate(**data).verdict is Verdict.NEEDS_HUMAN_REVIEW
 
 
 @pytest.mark.parametrize("review", [
@@ -141,7 +145,10 @@ def test_runtime_reports_incomplete_review_even_if_it_can_return_a_comment(
         "repository": "example/project", "pr_number": 17, "files": ["module.py"],
         "snapshot": data["snapshot"], "dependencies": dependencies,
     }, "example/project")
-    result = {"review": "Cobra review", "inline_findings": findings}
+    result = {
+        "review": "Cobra review", "inline_findings": findings,
+        "merge_recommendation": "approve", "change_risk": "low",
+    }
     client = Mock()
     client.chat.return_value = ChatResponse(
         done_reason=done_reason, message=Message(role="assistant", content=json.dumps(result)),
@@ -167,8 +174,8 @@ def test_truncated_file_read_records_coverage_and_holds_policy():
     review = json.dumps({"review": "Cobra review", "inline_findings": [], "merge_recommendation": "approve"})
     client = Mock()
     client.chat.side_effect = [
-        ChatResponse(message=Message(role="assistant", tool_calls=[tool_call])),
-        ChatResponse(message=Message(role="assistant", content=review)),
+        ChatResponse(done_reason="stop", message=Message(role="assistant", tool_calls=[tool_call])),
+        ChatResponse(done_reason="stop", message=Message(role="assistant", content=review)),
     ]
 
     result = run_prepared_review(client, "test-model", prepared)
@@ -192,7 +199,7 @@ def test_risk_opt_in_preserves_mandatory_attestation_and_optional_hold():
     }
     client = Mock()
     client.chat.return_value = ChatResponse(
-        message=Message(role="assistant", content=json.dumps(model_reply)),
+        done_reason="stop", message=Message(role="assistant", content=json.dumps(model_reply)),
     )
 
     result = run_prepared_review(client, "test-model", prepared)
@@ -200,5 +207,6 @@ def test_risk_opt_in_preserves_mandatory_attestation_and_optional_hold():
 
     assert result["change_risk"] == "high"
     assert result["merge_recommendation"] == "needs_human_review"
-    assert result["policy_review_complete"] is True
-    assert evaluate(**(data | {"review": result})).verdict is Verdict.PASS
+    assert result["policy_review_complete"] is False
+    assert result["review_integrity"]["reasons"] == ["approval_conflicts_with_risk"]
+    assert evaluate(**(data | {"review": result})).verdict is Verdict.NEEDS_HUMAN_REVIEW

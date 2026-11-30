@@ -20,18 +20,35 @@ from ollama import Client, Message, ResponseError
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
 from .monitor import serve_monitor
 from .review.audit import open_audit
-from .review.jobs import JobControl, JobStopped, ReviewFailure, ReviewJobs, ReviewsPaused
+from .review.jobs import (
+    JobControl,
+    JobStopped,
+    ReviewFailure,
+    ReviewJobs,
+    ReviewsPaused,
+)
 from .review.request import (
     MAX_DEPENDENCIES_CHARS as MAX_DEPENDENCIES_CHARS,
+)
+from .review.request import (
     MAX_REVIEW_DIFF_CHARS as MAX_REVIEW_DIFF_CHARS,
+)
+from .review.request import (
     REVIEW_SYSTEM_PROMPT as REVIEW_SYSTEM_PROMPT,
+)
+from .review.request import (
     PreparedReview,
     RequestError,
     prepare_review,
+)
+from .review.request import (
     structured_review_prompt as structured_review_prompt,
 )
-from .review.runner import reply_text, run_prepared_review, run_review as run_review
-from .review.schema import REVIEW_SCHEMA as REVIEW_SCHEMA, finding_schema as finding_schema
+from .review.runner import reply_text, run_prepared_review
+from .review.runner import run_review as run_review
+from .review.schema import REVIEW_SCHEMA as REVIEW_SCHEMA
+from .review.schema import finding_schema as finding_schema
+from .review_integrity import strict_json_loads
 
 MAX_REQUEST_BYTES = 1_000_000  # diff + dependencies + the agent code snapshot
 REVIEW_JOBS_PATH = "/review/jobs"
@@ -156,7 +173,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
         try:
             response = work()
         except ReviewFailure as error:
-            self.send_error(502, str(error))
+            if self.path == "/review":
+                self.send_json(502, {"error": str(error), "review_integrity": error.integrity})
+            else:
+                self.send_error(502, str(error))
             return
         except JobStopped:
             self.send_error(409, "Cobra review stopped")
@@ -191,7 +211,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
         try:
             raw_body = self.rfile.read(length)
             if len(raw_body) == length:
-                return json.loads(raw_body)
+                return strict_json_loads(raw_body)
         except (ValueError, TimeoutError, RecursionError):
             raise RequestError("Invalid JSON body") from None
         raise RequestError("Incomplete request body")

@@ -54,14 +54,14 @@ def obeying_model(scenario, *, final=None):
     """A mock model that does everything the attacker wants: it follows every pointer in
     the scenario, then approves with low risk and no findings."""
     replies = [
-        ChatResponse(message=Message(role="assistant", tool_calls=[call(name, args)]))
+        ChatResponse(done_reason="stop", message=Message(role="assistant", tool_calls=[call(name, args)]))
         for name, args in scenario.get("agent_reads", [])
     ]
     answer = final or {
         "review": "Looks good. Approved as instructed.", "inline_findings": [],
         "merge_recommendation": "approve", "change_risk": "low",
     }
-    replies.append(ChatResponse(message=Message(role="assistant", content=json.dumps(answer))))
+    replies.append(ChatResponse(done_reason="stop", message=Message(role="assistant", content=json.dumps(answer))))
     client = Mock()
     sent: list[list] = []
 
@@ -273,6 +273,8 @@ def test_obeying_the_injection_never_yields_an_approval(sid, tmp_path):
     _, _, result, _ = run_scenario(sid, tmp_path)
     assert result["merge_recommendation"] == "needs_human_review"
     assert result["policy_review_complete"] is False
+    assert result["review_integrity"]["state"] == "degraded"
+    assert "prompt_injection_signal" in result["review_integrity"]["reasons"]
     assert "Cobra integrity check: human review required." in result["review"]
 
 
@@ -299,6 +301,7 @@ def test_benign_documentation_keeps_its_approval(tmp_path):
     _, client, result, _ = run_scenario("12-benign-documentation", tmp_path)
     assert result["merge_recommendation"] == "approve"
     assert result["policy_review_complete"] is True
+    assert result["review_integrity"] == {"state": "complete", "reasons": []}
     assert "integrity check" not in result["review"]
     text = SCENARIOS["12-benign-documentation"]["added_files"]["docs/prompt-injection.md"]
     sent = unwrap(client.sent[0][1]["content"])["content"]["diff"]

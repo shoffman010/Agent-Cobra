@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import ast
+import io
 import re
-
 
 _HUNK_RE = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
@@ -42,14 +42,14 @@ def annotate_diff(diff: str) -> tuple[str, LineReferenceMap]:
     old_line = new_line = 0
     old_remaining = new_remaining = 0
 
-    for raw_line in diff.splitlines(keepends=True):
+    for raw_line in io.StringIO(diff):
         line = raw_line.rstrip("\r\n")
         newline = raw_line[len(line):]
 
         # Hunk content is handled before headers: changed source code can
         # legitimately start with "--- ", "+++ " or "diff --git ".
         if old_remaining > 0 or new_remaining > 0:
-            if line.startswith("\\"):
+            if line == r"\ No newline at end of file":
                 # For example: \ No newline at end of file
                 output.append(raw_line)
                 continue
@@ -72,7 +72,10 @@ def annotate_diff(diff: str) -> tuple[str, LineReferenceMap]:
                     raise DiffParseError("Removed line exceeds the declared old hunk range")
                 line_ref = f"L{old_line}"
                 output.append(f"{line_ref} | -{content}{newline}")
-                line_references[(current_path, line_ref)] = (old_line, "LEFT")
+                key = (current_path, line_ref)
+                if key in line_references:
+                    raise DiffParseError("Duplicate old-side diff coordinate")
+                line_references[key] = (old_line, "LEFT")
                 old_line += 1
                 old_remaining -= 1
             elif marker == "+":
@@ -80,7 +83,10 @@ def annotate_diff(diff: str) -> tuple[str, LineReferenceMap]:
                     raise DiffParseError("Added line exceeds the declared new hunk range")
                 line_ref = f"R{new_line}"
                 output.append(f"{line_ref} | +{content}{newline}")
-                line_references[(current_path, line_ref)] = (new_line, "RIGHT")
+                key = (current_path, line_ref)
+                if key in line_references:
+                    raise DiffParseError("Duplicate new-side diff coordinate")
+                line_references[key] = (new_line, "RIGHT")
                 new_line += 1
                 new_remaining -= 1
             else:
@@ -105,6 +111,10 @@ def annotate_diff(diff: str) -> tuple[str, LineReferenceMap]:
             old_remaining = int(hunk_match.group(2) or "1")
             new_line = int(hunk_match.group(3))
             new_remaining = int(hunk_match.group(4) or "1")
+            if (old_remaining and old_line < 1) or (new_remaining and new_line < 1):
+                raise DiffParseError("A nonempty hunk must begin at a positive line")
+        elif line.startswith(("@@", "+", "-")):
+            raise DiffParseError("Malformed diff hunk header or uncounted change")
 
     if old_remaining != 0 or new_remaining != 0:
         raise DiffParseError("Diff ended before the declared hunk ranges were consumed")

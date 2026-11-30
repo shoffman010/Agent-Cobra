@@ -25,6 +25,13 @@ Document implemented controls and their checks here as they are added.
 
 - The model's `merge_recommendation` is advisory. A missing or unknown value
   becomes `needs_human_review`.
+- The model also returns `change_risk` (`low`, `medium`, `high`): the risk of
+  the change itself, independent of findings. A missing or unknown value becomes
+  `high`. The server turns `approve` into `needs_human_review` for any risk
+  above `low`, and the gate requires `low`. The rating can only make the
+  decision stricter and never replaces the path and diff restrictions. The
+  response includes it only when the request sets `report_change_risk: true`,
+  so publishers installed earlier, which reject unknown keys, keep working.
 - If validation drops any inline finding (invalid or duplicate), `approve`
   becomes `needs_human_review`, so a dropped critical finding cannot lead to
   auto-merge.

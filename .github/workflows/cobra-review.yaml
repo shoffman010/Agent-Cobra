@@ -109,7 +109,8 @@ jobs:
               files: [$pr[0].files[].path],
               diff: $diff,
               dependencies: $dependencies,
-              snapshot: $snapshot[0]
+              snapshot: $snapshot[0],
+              report_change_risk: true
             }' |
           python3 -I scripts/request_review.py > "$RUNNER_TEMP/cobra-response.json"
 
@@ -123,7 +124,7 @@ jobs:
           jq -e '
             (.review | type == "string" and length > 0 and length <= 5000) and
             (.inline_findings | type == "array" and length <= 20) and
-            ((keys - ["review", "inline_findings", "merge_recommendation"]) | length == 0)
+            ((keys - ["review", "inline_findings", "merge_recommendation", "change_risk"]) | length == 0)
           ' "$RUNNER_TEMP/cobra-response.json" > /dev/null
 
       - name: Prepare GitHub review payload

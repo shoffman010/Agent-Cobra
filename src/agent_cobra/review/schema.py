@@ -24,6 +24,15 @@ MERGE_RECOMMENDATIONS = [
 ]
 DEFAULT_MERGE_RECOMMENDATION = "needs_human_review"
 
+# How risky the change itself is, independent of any finding. Advisory too: it can
+# only make the outcome stricter, never replace the gate's path restrictions.
+CHANGE_RISKS = [
+    "low",
+    "medium",
+    "high",
+]
+DEFAULT_CHANGE_RISK = "high"
+
 BASE_FINDING_PROPERTIES = {
     "title": {
         "type": "string",
@@ -86,11 +95,16 @@ REVIEW_SCHEMA = {
             "type": "string",
             "enum": MERGE_RECOMMENDATIONS,
         },
+        "change_risk": {
+            "type": "string",
+            "enum": CHANGE_RISKS,
+        },
     },
     "required": [
         "review",
         "inline_findings",
         "merge_recommendation",
+        "change_risk",
     ],
     "additionalProperties": False,
 }

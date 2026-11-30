@@ -221,6 +221,18 @@ class BuildGitHubReviewPayloadTests(unittest.TestCase):
         self.assertEqual(payload["event"], "COMMENT")
         self.assertNotIn("merge_recommendation", payload)
 
+    def test_accepts_change_risk_and_does_not_publish_it(self):
+        cobra = {
+            "review": "Rename only.",
+            "inline_findings": [],
+            "merge_recommendation": "approve",
+            "change_risk": "low",
+        }
+
+        payload, _ = build_github_review_payload(cobra, valid_pr_data(), NEW_FILE_DIFF)
+
+        self.assertNotIn("change_risk", payload)
+
     def test_rejects_unknown_top_level_key(self):
         with self.assertRaises(ReviewPreparationError):
             build_github_review_payload(

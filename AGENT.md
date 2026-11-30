@@ -101,9 +101,9 @@ from its packaged prompt.
 | `qwen3-coder:30b` via Ollama (mixture of experts, 30.5B parameters, 3.3B active, about 19 GB) | Reviews, tool selection, and team chat | Context 32,768 tokens; temperature 0 and up to 4,096 output tokens for structured reviews |
 
 The model runs on the team's host; code and prompts are not sent to a hosted model API.
-`devstral-small-2:24b` and `gpt-oss:20b` were considered as alternatives
-(`docs/sources.md`) but are not used. Any Ollama model with tool calling can be set
-with `OLLAMA_MODEL`; reviews were only evaluated with `qwen3-coder:30b`.
+`devstral-small-2:24b` and `gpt-oss:20b` were considered as alternatives but are not
+used. Any Ollama model with tool calling can be set with `OLLAMA_MODEL`; reviews were
+only evaluated with `qwen3-coder:30b`.
 
 ## Where to read more
 

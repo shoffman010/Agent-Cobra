@@ -1,6 +1,7 @@
 """Read-only dashboard served on a separate loopback listener."""
 
 import json
+import webbrowser
 from contextlib import contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -19,20 +20,32 @@ ROUTES = {
 
 
 @contextmanager
-def serve_monitor(jobs: ReviewJobs, *, enabled: bool):
+def serve_monitor(jobs: ReviewJobs, *, enabled: bool, open_browser: bool = False):
     if not enabled:
         yield
         return
 
     with HTTPServer(("127.0.0.1", PORT), partial(MonitorHandler, jobs)) as server:
         worker = Thread(target=server.serve_forever, name="cobra-monitor", daemon=True)
-        print(f"Cobra monitor: http://127.0.0.1:{server.server_port}", flush=True)
+        url = f"http://127.0.0.1:{server.server_port}/"
+        print(f"Cobra monitor: {url}", flush=True)
         worker.start()
         try:
+            if open_browser:
+                Thread(target=_open_browser, args=(url,), daemon=True).start()
             yield
         finally:
             server.shutdown()
             worker.join()
+
+
+def _open_browser(url: str) -> None:
+    try:
+        if webbrowser.open_new(url):
+            return
+    except (OSError, webbrowser.Error):
+        pass
+    print(f"Open the Cobra monitor at {url}", flush=True)
 
 
 class MonitorHandler(BaseHTTPRequestHandler):

@@ -117,9 +117,14 @@ while the Cobra host is idle to keep inference to one request at a time.
 
 ### Live review monitor
 
-Use `make serve-monitor` in place of `make serve`, then open
-`http://127.0.0.1:8081` on the host. Submit a PR through the existing workflow
-or use `make review-local` to watch a job move from the queue to a review.
+Run `make monitor` on the host to open the dashboard in your browser. It
+opens the existing monitor if one is running. If you started Cobra with
+`make serve`, stop that process before switching. Use **Pop out** beside the
+connection status for a compact window you can put beside your terminal.
+For a manual launch, use `make serve-monitor` and open `http://127.0.0.1:8081/`.
+
+Submit a PR through the existing workflow or use `make review-local` to
+watch a job move from the queue to a review.
 The read-only dashboard shows job state, elapsed time, model rounds and tool
 outcomes. It keeps the current process's recent history in memory.
 

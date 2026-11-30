@@ -60,7 +60,11 @@ def main() -> None:
     try:
         with HTTPServer(("127.0.0.1", 8080), partial(ReviewHandler, state)) as server:
             print("Cobra API listening on http://127.0.0.1:8080", flush=True)
-            with serve_monitor(state.jobs, enabled=os.getenv("COBRA_MONITOR") == "1"):
+            with serve_monitor(
+                state.jobs,
+                enabled=os.getenv("COBRA_MONITOR") == "1",
+                open_browser=os.getenv("COBRA_MONITOR_OPEN") == "1",
+            ):
                 server.serve_forever()
     finally:
         state.jobs.close()

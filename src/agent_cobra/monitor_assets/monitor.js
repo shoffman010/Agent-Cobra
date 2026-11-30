@@ -14,6 +14,17 @@ let snapshot;
 let selectedId;
 let connected = false;
 
+setLayout();
+window.addEventListener("hashchange", setLayout);
+byId("pop-out").addEventListener("click", () => {
+  const popup = window.open("/#compact", "cobra-monitor", "popup,width=760,height=620");
+  if (popup) {
+    popup.focus();
+  } else {
+    location.hash = "compact";
+  }
+});
+
 renderConnection(false, "Connecting");
 poll();
 
@@ -24,6 +35,12 @@ byId("jobs").addEventListener("click", (event) => {
     render(snapshot);
   }
 });
+
+function setLayout() {
+  const compact = location.hash === "#compact";
+  document.body.classList.toggle("compact", compact);
+  byId("pop-out").hidden = compact;
+}
 
 async function poll() {
   try {

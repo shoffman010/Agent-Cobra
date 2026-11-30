@@ -14,9 +14,12 @@
         <p class="brand"><span class="mark" aria-hidden="true">C</span> AGENT COBRA</p>
         <h1>Review monitor</h1>
       </div>
-      <p id="connection" class="connection" data-connected="false" role="status">
-        <span class="dot" aria-hidden="true"></span><span id="connection-label">Connecting</span>
-      </p>
+      <div class="monitor-actions">
+        <p id="connection" class="connection" data-connected="false" role="status">
+          <span class="dot" aria-hidden="true"></span><span id="connection-label">Connecting</span>
+        </p>
+        <button id="pop-out" class="pop-out" type="button" hidden>Pop out <span aria-hidden="true">↗</span></button>
+      </div>
     </header>
 
     <section class="metrics" aria-label="Queue overview">

@@ -12,12 +12,14 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from secrets import compare_digest
 from threading import BoundedSemaphore, Lock
+from uuid import uuid4
 
 from httpx import HTTPError
 from ollama import Client, Message, ResponseError
 
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
 from .monitor import serve_monitor
+from .review.audit import open_audit
 from .review.jobs import JobControl, JobStopped, ReviewFailure, ReviewJobs, ReviewsPaused
 from .review.request import (
     MAX_DEPENDENCIES_CHARS as MAX_DEPENDENCIES_CHARS,
@@ -136,7 +138,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def run_inline_review(self, review: PreparedReview) -> dict:
         with self.state.jobs.inline_review() as control:
-            return run_prepared_review(self.state.client, self.state.model, review, control)
+            audit = open_audit(f"inline-{uuid4().hex}")
+            return run_prepared_review(
+                self.state.client, self.state.model, review, control, audit=audit,
+            )
 
     def handle_chat(self, payload: object) -> None:
         messages = chat_messages(payload)
@@ -219,8 +224,10 @@ class ServerState:
             continue
         try:
             client = ollama_client(timeout=min(JOB_MODEL_TIMEOUT, control.remaining()))
+            # The audit file is named after the job, so `make audit JOB=<id>` finds it.
+            audit = open_audit(control.job_id or f"inline-{uuid4().hex}")
             try:
-                return run_prepared_review(client, self.model, review, control)
+                return run_prepared_review(client, self.model, review, control, audit=audit)
             finally:
                 client.close()
         finally:

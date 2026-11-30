@@ -9,6 +9,15 @@ import pytest
 from agent_cobra import api
 
 
+@pytest.fixture(autouse=True)
+def audit_dir(tmp_path, monkeypatch):
+    """Write review audit files to a temporary folder, never into the repository."""
+    directory = tmp_path / "audit"
+    monkeypatch.setenv("COBRA_AUDIT_DIR", str(directory))
+    monkeypatch.delenv("COBRA_AUDIT", raising=False)
+    return directory
+
+
 @pytest.fixture
 def post_json(monkeypatch):
     def post(path, token, payload):

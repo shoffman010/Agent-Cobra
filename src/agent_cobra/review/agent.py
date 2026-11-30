@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from ollama import Client, Message
 
+from .audit import NO_AUDIT, AuditLog, clip, response_stats, sha256, tool_calls_of
 from .jobs import JobControl
 from .tools import TOOL_NAMES, TOOL_SCHEMAS, ReviewTools, ToolError
 from .validation import parse_review_envelope
@@ -58,11 +59,14 @@ def run_agent_review(
     clock: Callable[[], float] = time.monotonic,
     on_step: Callable[[str], None] | None = None,
     control: JobControl | None = None,
+    audit: AuditLog = NO_AUDIT,
 ) -> tuple[Message, list[dict]]:
     """Run the agent loop. Returns the final answer and a trace of every tool call.
 
     `on_step`, if given, receives a one-line description of each step as it happens
     (tool names, arguments and result sizes only; never file contents).
+    `audit` receives the full record: every model request and answer, and every tool
+    call with its complete arguments and result.
     """
     options = {"num_ctx": 32_768}
     if output_schema is not None:
@@ -85,8 +89,35 @@ def run_agent_review(
     left_out = f" ({tools.omitted} left out: snapshot incomplete)" if tools.omitted else ""
     report(f"agent started with {len(tools.files)} files in the snapshot{left_out}")
 
+    audit.record(
+        "agent_started", snapshot_files=len(tools.files), snapshot_omitted=tools.omitted,
+        limits={"max_rounds": limits.max_rounds, "max_tool_calls": limits.max_tool_calls,
+                "time_budget": limits.time_budget},
+    )
+
     def finished(reason: str) -> None:
         report(f"{reason} after {len(trace)} tool calls, {clock() - started:.1f} s")
+        audit.record("agent_finished", reason=reason, tool_calls=len(trace),
+                     seconds=round(clock() - started, 1))
+
+    def stopped(reason: str) -> None:
+        report(reason)
+        audit.record("loop_stopped", reason=reason, tool_calls=len(trace))
+
+    def ask(step: str | int, **kwargs) -> Message:
+        """One model call, recorded in the audit trail with its answer, tokens and time."""
+        audit.record(
+            "model_request", round=step, messages=len(history),
+            tools_offered="tools" in kwargs, format_enforced=kwargs.get("format") is not None,
+        )
+        response = client.chat(model=model, messages=history, options=options, **kwargs)
+        message = response.message
+        audit.record(
+            "model_response", round=step, content=clip(message.content),
+            thinking=clip(getattr(message, "thinking", None)),
+            tool_calls=tool_calls_of(message), **response_stats(response),
+        )
+        return message
 
     def _final_answer() -> Message:
         """One last call: no tools offered, and the required output format enforced."""
@@ -94,9 +125,7 @@ def run_agent_review(
         if control is not None:
             control.progress("format")
         report("asking the model for the final answer (no more tools)")
-        final = client.chat(
-            model=model, messages=history, options=options, format=output_schema
-        ).message
+        final = ask("final", format=output_schema)
         checkpoint()
         if final.tool_calls:
             raise ValueError("Review requested a tool after tool use ended")
@@ -106,10 +135,10 @@ def run_agent_review(
     for round_number in range(1, limits.max_rounds + 1):
         checkpoint()
         if clock() >= deadline:
-            report("time budget used up")
+            stopped("time budget used up")
             break
         if calls_used >= limits.max_tool_calls:
-            report("tool call budget used up")
+            stopped("tool call budget used up")
             break
 
         if control is not None:
@@ -117,19 +146,14 @@ def run_agent_review(
         report(f"round {round_number}: asking the model")
         # No `format` here: with a JSON schema forced, some models answer straight away
         # in JSON and never call a tool. The format is applied in the final call instead.
-        answer = client.chat(
-            model=model,
-            messages=history,
-            tools=TOOL_SCHEMAS,
-            options=options,
-        ).message
+        answer = ask(round_number, tools=TOOL_SCHEMAS)
         checkpoint()
         if not answer.tool_calls:
             # The model decided it has enough evidence.
             if output_schema is None or parse_review_envelope(answer.content or "") is not None:
                 finished(f"round {round_number}: model answered")
                 return answer, trace
-            report(f"round {round_number}: model finished using tools")
+            stopped(f"round {round_number}: model finished using tools")
             history.append(answer)  # keep its reasoning for the formatted answer
             history.append({"role": "user", "content": FORMAT_ANSWER_PROMPT})
             return _final_answer(), trace
@@ -158,6 +182,11 @@ def run_agent_review(
                 except ToolError as error:
                     result, status = f"Tool request rejected: {error}", "rejected"
             history.append(Message(role="tool", tool_name=name, content=result))
+            audit.record(
+                "tool_call", round=round_number, tool=name,
+                arguments=dict(arguments) if isinstance(arguments, Mapping) else str(arguments),
+                status=status, result=result, result_sha256=sha256(result),
+            )
             described = _describe(arguments if isinstance(arguments, Mapping) else str(arguments))
             trace.append({
                 "round": round_number,
@@ -172,6 +201,10 @@ def run_agent_review(
                     "tool", tool=name if name in TOOL_NAMES else "unknown_tool", outcome=status,
                 )
             report(f"round {round_number}: {name} {described} -> {status}, {len(result)} chars")
+
+    else:
+        # All rounds were used without the model answering (no `break` above).
+        audit.record("loop_stopped", reason="round limit reached", tool_calls=len(trace))
 
     # A limit was reached: one last call without tools, so the model must answer.
     history.append({"role": "user", "content": FINAL_ANSWER_PROMPT})

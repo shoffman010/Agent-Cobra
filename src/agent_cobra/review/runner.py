@@ -1,5 +1,6 @@
 """Run model calls and convert their replies into Cobra review results."""
 
+import json
 import logging
 from collections.abc import Callable
 
@@ -7,11 +8,19 @@ from httpx import HTTPError
 from ollama import Client, Message, ResponseError
 
 from .agent import run_agent_review
-from .jobs import JobControl, ReviewFailure
+from .audit import (
+    NO_AUDIT,
+    AuditLog,
+    clip,
+    response_stats,
+    sha256,
+    snapshot_fingerprint,
+    tool_calls_of,
+)
+from .jobs import JobControl, JobStopped, ReviewFailure
 from .request import PreparedReview
 from .schema import REVIEW_SCHEMA
 from .validation import parse_review
-
 
 LOGGER = logging.getLogger(__name__)
 
@@ -46,6 +55,63 @@ def run_prepared_review(
     control: JobControl | None = None,
     *,
     on_step: Callable[[str], None] | None = None,
+    audit: AuditLog = NO_AUDIT,
+) -> dict:
+    """Run one review. With an enabled `audit`, every step is written to the audit trail."""
+    start_audit(audit, model, review)
+    try:
+        response = _run_prepared_review(client, model, review, control, on_step, audit)
+    except JobStopped:
+        audit.record("review_cancelled", reason="kill switch or deadline")
+        raise
+    except ReviewFailure as error:
+        audit.record("review_failed", error=str(error))
+        raise
+    except Exception as error:
+        audit.record("review_failed", error=f"unexpected {type(error).__name__}")
+        raise
+    audit.record(
+        "review_finished",
+        result={key: value for key, value in response.items() if key != "agent_trace"},
+    )
+    return response
+
+
+def start_audit(audit: AuditLog, model: str, review: PreparedReview) -> None:
+    """Record what this review is about, and save the inputs needed to replay it."""
+    if not audit.enabled:
+        return
+    tools = review.tools
+    audit.record(
+        "review_started",
+        pr_number=review.pr_number,
+        model=model,
+        structured=review.structured,
+        agent=tools is not None,
+        changed_files=sorted(review.changed_files),
+        prompt_sha256=sha256(json.dumps(review.messages, ensure_ascii=False, sort_keys=True)),
+        diff_sha256=sha256(tools.diff) if tools is not None else None,
+        snapshot_sha256=snapshot_fingerprint(tools.files) if tools is not None else None,
+        snapshot_files=len(tools.files) if tools is not None else None,
+        snapshot_omitted=tools.omitted if tools is not None else None,
+    )
+    audit.save_inputs({
+        "model": model,
+        "messages": review.messages,
+        "structured": review.structured,
+        "changed_files": sorted(review.changed_files),
+        "diff": tools.diff if tools is not None else None,
+        "snapshot": {"files": tools.files, "omitted": tools.omitted} if tools is not None else None,
+    })
+
+
+def _run_prepared_review(
+    client: Client,
+    model: str,
+    review: PreparedReview,
+    control: JobControl | None,
+    on_step: Callable[[str], None] | None,
+    audit: AuditLog,
 ) -> dict:
     schema = REVIEW_SCHEMA if review.structured else None
     trace = None
@@ -57,13 +123,15 @@ def run_prepared_review(
             report("No snapshot in request: single model call, no agent")
             answer = run_review(
                 client, model, review.messages, output_schema=schema, control=control,
+                audit=audit,
             )
         else:
             answer, trace = run_agent_review(
                 client, model, review.messages, review.tools,
-                output_schema=schema, control=control, on_step=report,
+                output_schema=schema, control=control, on_step=report, audit=audit,
             )
-    except (ConnectionError, HTTPError, ResponseError, ValueError):
+    except (ConnectionError, HTTPError, ResponseError, ValueError) as error:
+        audit.record("model_error", error=type(error).__name__)
         raise ReviewFailure("Ollama request failed") from None
 
     reply = reply_text(answer)
@@ -87,6 +155,7 @@ def run_review(
     find_callers: Callable[[str], str | None] | None = None,
     output_schema: dict | None = None,
     control: JobControl | None = None,
+    audit: AuditLog = NO_AUDIT,
 ) -> Message:
     options = {"num_ctx": 32_768}
     if output_schema is not None:
@@ -95,9 +164,19 @@ def run_review(
     def call_model(history, **kwargs) -> Message:
         if control is not None:
             control.check()
-        reply = client.chat(
+        audit.record(
+            "model_request", round="single", messages=len(history),
+            tools_offered="tools" in kwargs, format_enforced=output_schema is not None,
+        )
+        response = client.chat(
             model=model, messages=history, options=options, format=output_schema, **kwargs
-        ).message
+        )
+        reply = response.message
+        audit.record(
+            "model_response", round="single", content=clip(reply.content),
+            thinking=clip(getattr(reply, "thinking", None)),
+            tool_calls=tool_calls_of(reply), **response_stats(response),
+        )
         if control is not None:
             control.check()
         return reply

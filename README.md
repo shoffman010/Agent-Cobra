@@ -193,39 +193,62 @@ auto-merge. The model only recommends. `scripts/auto_merge_gate.py` and GitHub
 make the decision, and the review is still published as a comment. All of
 these conditions must hold:
 
-1. Cobra returned `merge_recommendation: "approve"`.
-2. No inline finding is `critical` or `high`, and every finding has a known severity.
-3. The change is simple: the PR is not a draft and has no `cobra:no-auto-merge`
+1. Cobra returned `merge_recommendation: "approve"`. If the server dropped any
+   inline finding during validation (an invalid line reference, a duplicate),
+   it changes `approve` to `needs_human_review`, because the dropped finding may
+   have been critical.
+2. Cobra rated the change itself as `change_risk: "low"`. Finding no problem
+   is not the same as a safe change: a typo fix is low risk, a business logic
+   change medium, and an authentication or merge-automation change high, even
+   with no finding. A missing or unknown value counts as `high`, and the server
+   also turns `approve` into `needs_human_review` for any risk above `low`.
+   This rating can only make the decision stricter; the path and diff
+   restrictions below apply whatever the model says.
+3. No remaining inline finding is `critical` or `high`, and every finding has a known severity.
+4. The change is simple: the PR is not a draft and has no `cobra:no-auto-merge`
    label; it changes at most 10 files and 200 lines; it touches no CI, scripts,
    dependency, lock, environment or agent prompt files; it deletes, renames,
    copies, or changes the mode of no file and has no binary, symlink or
-   submodule changes; and Cobra read every changed file in full.
-4. All required checks pass. GitHub auto-merge waits for them.
-5. The PR head is still the analyzed commit. The gate compares SHAs, and
+   submodule changes; and every changed file is in the snapshot available to
+   Cobra's tools.
+5. Cobra published a mandatory `cobra-policy` PASS for this head and GitHub
+   permits the merge under its required checks.
+6. The PR head is still the analyzed commit. The gate compares SHAs, and
    `gh pr merge --match-head-commit` pins the merge to that commit.
-6. Branch protection allows the merge. Cobra never uses `--admin`, so required
+7. Branch protection allows the merge. Cobra never uses `--admin`, so required
    approvals and other rules still apply.
 
-The gate runs in the read-only `review` job without a token. A separate
-`merge-gate` job holds the write permission. It enables squash auto-merge when
-the gate passes. Otherwise it disables any existing auto-merge, so approval
-never carries over to a new commit.
+The coverage table records what was available and what the agent received.
+
+| Level | Meaning |
+| --- | --- |
+| Snapshot | The file is available to the agent's tools. |
+| Context | What the model received: the diff and file lines from `read_file` calls in the agent trace. |
+| Review | Whether the change was really analyzed. This cannot be verified, so it is always `not verifiable`. |
+
+The table is informational. It cannot verify whether the model analyzed
+every change. The mandatory policy separately checks review completeness.
+
+The optional gate evaluates local inputs without a token. A separate job
+handles GitHub auto-merge after the mandatory policy has published PASS.
+When the optional gate fails, Cobra withdraws an existing auto-merge request.
 
 To turn it on for a repository:
 
 1. In **Settings > General**, enable **Allow auto-merge** and **Allow squash merging**.
-2. Add a branch protection rule or ruleset for the default branch. Require the
-   `review` and `merge-gate` checks from **Cobra PR review**, **Gitleaks**, and
-   the project's own test checks.
+2. Configure and require `cobra-policy` from the dedicated App as described in
+   [SAFETY.md](SAFETY.md#mandatory-merge-policy). Keep Gitleaks and the project's
+   existing required checks.
 3. Set the repository variable with
    `gh variable set COBRA_AUTO_MERGE --body true --repo OWNER/REPO`.
    Remove it or set another value to turn the feature off.
 
 Add the `cobra:no-auto-merge` label to keep a PR out of auto-merge. A merge
 made with the workflow's `GITHUB_TOKEN` does not start `push` workflows on the
-default branch. Restart the host after updating so the model returns a
-recommendation. Target repositories also need `scripts/auto_merge_gate.py`
-and the updated workflow from `make install-ci`.
+default branch. Restart the host after updating so it can report review
+completeness and change risk. Use `make install-ci` to install the updated
+workflow and scripts in a target repository. The workflow requests both
+fields explicitly. A host that omits either field cannot authorize auto-merge.
 
 ### Test a review through the host
 

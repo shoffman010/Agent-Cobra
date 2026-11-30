@@ -20,6 +20,7 @@ CI_FILES = (
     "scripts/build_snapshot.py",
     "scripts/prepare_github_review.py",
     "scripts/auto_merge_gate.py",
+    "scripts/merge_policy.py",
     "scripts/request_review.py",
 )
 REPO_NAME = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")

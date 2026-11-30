@@ -181,14 +181,15 @@ def _validate_overall_response(cobra_data: object) -> tuple[str, list[Any]]:
     if not isinstance(cobra_data, dict):
         raise ReviewPreparationError("Cobra response must be a JSON object")
 
-    # merge_recommendation is optional and only read by scripts/auto_merge_gate.py.
+    # merge_recommendation and change_risk are optional and only read by
+    # scripts/auto_merge_gate.py.
     keys = set(cobra_data)
     if not REQUIRED_RESPONSE_KEYS <= keys or not keys <= REQUIRED_RESPONSE_KEYS | {
-        "merge_recommendation"
+        "merge_recommendation", "change_risk"
     }:
         raise ReviewPreparationError(
             "Cobra response must contain 'review' and 'inline_findings', "
-            "and optionally 'merge_recommendation'"
+            "and optionally 'merge_recommendation' and 'change_risk'"
         )
 
     review = cobra_data.get("review")

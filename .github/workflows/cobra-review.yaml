@@ -2,7 +2,7 @@ name: Cobra PR review
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
     inputs:
       pr:
@@ -12,11 +12,77 @@ on:
 
 # Each job declares the permissions it needs.
 permissions: {}
+concurrency:
+  group: cobra-review-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: false
 
 jobs:
+  policy-pending:
+    if: >-
+      vars.COBRA_POLICY_APP_CLIENT_ID != '' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: cobra-policy
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.identity.outputs.head }}
+      base: ${{ steps.identity.outputs.base }}
+    env:
+      PR: ${{ github.event.pull_request.number || inputs.pr }}
+      EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Identify the exact PR head
+        id: identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          DATA="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
+            --json headRefOid,baseRefOid,baseRefName,isCrossRepository,state)"
+          jq -e --arg branch "$DEFAULT_BRANCH" \
+            '.state == "OPEN" and .isCrossRepository == false and .baseRefName == $branch' <<< "$DATA" >/dev/null
+          HEAD_SHA="$(jq -r .headRefOid <<< "$DATA")"
+          BASE_SHA="$(jq -r .baseRefOid <<< "$DATA")"
+          [[ "$HEAD_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$BASE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+          [[ -z "$EVENT_HEAD" || "$EVENT_HEAD" == "$HEAD_SHA" ]]
+          printf 'head=%s\nbase=%s\n' "$HEAD_SHA" "$BASE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Get policy publisher token
+        id: publisher
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.COBRA_POLICY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.COBRA_POLICY_APP_PRIVATE_KEY }}
+          permission-statuses: write
+
+      # pull_request_target's implicit job checks belong to the base, so publish a
+      # commit status explicitly on the captured head from the dedicated App.
+      - name: Mark head policy pending
+        env:
+          GH_TOKEN: ${{ steps.publisher.outputs.token }}
+          HEAD_SHA: ${{ steps.identity.outputs.head }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --method POST "/repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context=cobra-policy -f state=pending -f description='Cobra policy evaluation pending' \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+
   review:
     # Never check out or execute code from the PR head.
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: policy-pending
+    if: >-
+      always() && !cancelled() &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (needs.policy-pending.result == 'success' || needs.policy-pending.result == 'skipped') &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -24,7 +90,13 @@ jobs:
       contents: read
     env:
       PR: ${{ github.event.pull_request.number || inputs.pr }}
+      EXPECTED_HEAD: ${{ needs.policy-pending.outputs.head || github.event.pull_request.head.sha }}
+      EXPECTED_BASE: ${{ needs.policy-pending.outputs.base }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     outputs:
+      verdict: ${{ steps.policy.outputs.verdict }}
+      analyzed_head: ${{ steps.policy.outputs.analyzed_head }}
+      analyzed_base: ${{ steps.policy.outputs.analyzed_base }}
       eligible: ${{ steps.gate.outputs.eligible }}
       head_sha: ${{ steps.gate.outputs.head_sha }}
 
@@ -39,17 +111,28 @@ jobs:
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
 
           gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
-            --json number,title,body,baseRefOid,headRefOid,files,isDraft,labels,additions,deletions \
+            --json number,title,body,baseRefOid,headRefOid,files,isDraft,labels,additions,deletions,isCrossRepository,baseRefName,state \
             > "$RUNNER_TEMP/pr.json"
 
-          gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" \
-            > "$RUNNER_TEMP/pr.diff"
+          jq -e --arg branch "$DEFAULT_BRANCH" \
+            '.state == "OPEN" and .isCrossRepository == false and .baseRefName == $branch' \
+            "$RUNNER_TEMP/pr.json" >/dev/null
+          HEAD_SHA="$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")"
+          BASE_SHA="$(jq -r .baseRefOid "$RUNNER_TEMP/pr.json")"
+          [[ "$HEAD_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$BASE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+          [[ -z "$EXPECTED_HEAD" || "$EXPECTED_HEAD" == "$HEAD_SHA" ]]
+          [[ -z "$EXPECTED_BASE" || "$EXPECTED_BASE" == "$BASE_SHA" ]]
 
       - name: Check out base branch (trusted code only)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Set up Python policy runtime
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.13"
 
       - name: Extract dependencies
         env:
@@ -62,6 +145,10 @@ jobs:
           git fetch --no-tags origin "pull/$PR/head"
           BASE_SHA=$(jq -r .baseRefOid "$RUNNER_TEMP/pr.json")
           HEAD_SHA=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
+          git diff --no-ext-diff --no-textconv --no-renames "$BASE_SHA...$HEAD_SHA" -- \
+            > "$RUNNER_TEMP/pr.diff"
+          git diff --no-ext-diff --no-textconv --no-renames --raw --no-abbrev -z "$BASE_SHA...$HEAD_SHA" -- \
+            > "$RUNNER_TEMP/pr.manifest"
           python3 -I scripts/extract_dependencies.py "$BASE_SHA" "$HEAD_SHA" \
             > "$RUNNER_TEMP/dependencies.md"
           # The PR's text files, so the review agent's read-only tools can look things up.
@@ -102,6 +189,7 @@ jobs:
             --arg repository "$GITHUB_REPOSITORY" \
             '{
               review_format: "github_review",
+              policy_review: true,
               repository: $repository,
               pr_number: $pr[0].number,
               pr_title: $pr[0].title,
@@ -109,22 +197,34 @@ jobs:
               files: [$pr[0].files[].path],
               diff: $diff,
               dependencies: $dependencies,
-              snapshot: $snapshot[0]
+              snapshot: $snapshot[0],
+              report_change_risk: true
             }' |
           python3 -I scripts/request_review.py > "$RUNNER_TEMP/cobra-response.json"
 
-          # Keep the agent's tool log for the summary; the review publisher expects only
-          # "review" and "inline_findings".
+          # Preserve the existing trace summary and keep policy attestation separate
+          # from the review publisher's existing response contract.
           jq '.agent_trace' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/agent-trace.json"
-          jq 'del(.agent_trace)' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/cobra-review.json"
-          mv "$RUNNER_TEMP/cobra-review.json" "$RUNNER_TEMP/cobra-response.json"
+          jq 'del(.agent_trace)' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/policy-review.json"
+          jq 'del(.policy_review_complete)' "$RUNNER_TEMP/policy-review.json" > "$RUNNER_TEMP/cobra-response.json"
 
           # Check the backend response before passing it to the preparation script.
           jq -e '
             (.review | type == "string" and length > 0 and length <= 5000) and
             (.inline_findings | type == "array" and length <= 20) and
-            ((keys - ["review", "inline_findings", "merge_recommendation"]) | length == 0)
+            ((keys - ["review", "inline_findings", "merge_recommendation", "change_risk"]) | length == 0)
           ' "$RUNNER_TEMP/cobra-response.json" > /dev/null
+
+      - name: Evaluate mandatory merge policy
+        id: policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/merge_policy.py evaluate \
+            --review "$RUNNER_TEMP/policy-review.json" --metadata "$RUNNER_TEMP/pr.json" \
+            --snapshot "$RUNNER_TEMP/snapshot.json" --diff "$RUNNER_TEMP/pr.diff" \
+            --manifest "$RUNNER_TEMP/pr.manifest" --github-output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Prepare GitHub review payload
         shell: bash
@@ -208,17 +308,88 @@ jobs:
             --pr-metadata "$RUNNER_TEMP/pr.json" \
             --diff "$RUNNER_TEMP/pr.diff" \
             --snapshot "$RUNNER_TEMP/snapshot.json" \
+            --agent-trace "$RUNNER_TEMP/agent-trace.json" \
             --current-head-sha "$CURRENT_HEAD_SHA" \
             --output "$RUNNER_TEMP/auto-merge-decision.json" \
             --github-output "$GITHUB_OUTPUT" \
             --summary "$GITHUB_STEP_SUMMARY"
 
-  # Make both "review" and "merge-gate" required checks. A new push then cannot
-  # merge until this job has decided again for the new head commit.
+  policy-publish:
+    needs: [policy-pending, review]
+    if: always() && needs.policy-pending.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: cobra-policy
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      verdict: ${{ steps.publish.outputs.verdict }}
+      head: ${{ steps.publish.outputs.head }}
+    env:
+      PR: ${{ github.event.pull_request.number || inputs.pr }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      HEAD_SHA: ${{ needs.policy-pending.outputs.head }}
+      BASE_SHA: ${{ needs.policy-pending.outputs.base }}
+      ANALYZED_HEAD: ${{ needs.review.outputs.analyzed_head }}
+      ANALYZED_BASE: ${{ needs.review.outputs.analyzed_base }}
+      VERDICT: ${{ needs.review.outputs.verdict }}
+      REVIEW_RESULT: ${{ needs.review.result }}
+    steps:
+      - name: Check out trusted policy code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Verify publication identity
+        id: status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+          DATA="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
+            --json headRefOid,baseRefOid,baseRefName,isCrossRepository,state || printf '{}')"
+          export CURRENT_HEAD="$(jq -r '.headRefOid // ""' <<< "$DATA")"
+          export CURRENT_BASE="$(jq -r '.baseRefOid // ""' <<< "$DATA")"
+          export PUBLICATION_ELIGIBLE="$(jq -r --arg branch "$DEFAULT_BRANCH" \
+            '.state == "OPEN" and .isCrossRepository == false and .baseRefName == $branch' <<< "$DATA")"
+          decision="$(env -u GH_TOKEN python3 scripts/merge_policy.py status)"
+          read -r state verdict <<< "$decision"
+          case "$state:$verdict" in
+            success:PASS|failure:BLOCK|error:NEEDS_HUMAN_REVIEW) ;;
+            *) exit 1 ;;
+          esac
+          printf 'state=%s\nverdict=%s\n' "$state" "$verdict" >> "$GITHUB_OUTPUT"
+
+      - name: Get policy publisher token
+        id: publisher
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.COBRA_POLICY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.COBRA_POLICY_APP_PRIVATE_KEY }}
+          permission-statuses: write
+
+      - name: Publish cobra-policy on the captured head
+        id: publish
+        env:
+          GH_TOKEN: ${{ steps.publisher.outputs.token }}
+          STATE: ${{ steps.status.outputs.state }}
+          POLICY_VERDICT: ${{ steps.status.outputs.verdict }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --method POST "/repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context=cobra-policy -f state="$STATE" -f description="$POLICY_VERDICT" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          printf 'verdict=%s\nhead=%s\n' "$POLICY_VERDICT" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
   merge-gate:
-    needs: review
+    needs: [review, policy-publish]
     if: >-
-      always() && vars.COBRA_AUTO_MERGE == 'true' &&
+      always() && !cancelled() && vars.COBRA_AUTO_MERGE == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -228,6 +399,9 @@ jobs:
     env:
       PR: ${{ github.event.pull_request.number || inputs.pr }}
       REVIEW_RESULT: ${{ needs.review.result }}
+      POLICY_RESULT: ${{ needs.policy-publish.result }}
+      POLICY_VERDICT: ${{ needs.policy-publish.outputs.verdict }}
+      POLICY_HEAD: ${{ needs.policy-publish.outputs.head }}
       ELIGIBLE: ${{ needs.review.outputs.eligible }}
       HEAD_SHA: ${{ needs.review.outputs.head_sha }}
     steps:
@@ -246,6 +420,8 @@ jobs:
           REASON=""
           if [[ "$REVIEW_RESULT" != success ]]; then
             REASON="The Cobra review job did not succeed."
+          elif [[ "$POLICY_RESULT" != success || "$POLICY_VERDICT" != PASS || "$POLICY_HEAD" != "$HEAD_SHA" ]]; then
+            REASON="Mandatory policy did not publish PASS for the analyzed commit."
           elif [[ "$ELIGIBLE" != true ]]; then
             REASON="The auto-merge gate did not pass."
           elif [[ ! "$HEAD_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
@@ -274,5 +450,5 @@ jobs:
           fi
           {
             echo "## Auto-merge"
-            echo "Not enabled. $REASON A human must merge this PR."
+            echo "Not enabled. $REASON Required checks still apply to manual merging."
           } >> "$GITHUB_STEP_SUMMARY"

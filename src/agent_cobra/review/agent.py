@@ -58,6 +58,7 @@ def run_agent_review(
     limits: AgentLimits = AgentLimits(),
     clock: Callable[[], float] = time.monotonic,
     on_step: Callable[[str], None] | None = None,
+    on_incomplete: Callable[[], None] | None = None,
     control: JobControl | None = None,
     audit: AuditLog = NO_AUDIT,
 ) -> tuple[Message, list[dict]]:
@@ -105,7 +106,8 @@ def run_agent_review(
         audit.record("loop_stopped", reason=reason, tool_calls=len(trace))
 
     def ask(step: str | int, **kwargs) -> Message:
-        """One model call, recorded in the audit trail with its answer, tokens and time."""
+        """One model call: recorded in the audit trail with its answer, tokens and time,
+        and reported as incomplete when the answer was cut off or the time budget ran out."""
         audit.record(
             "model_request", round=step, messages=len(history),
             tools_offered="tools" in kwargs, format_enforced=kwargs.get("format") is not None,
@@ -115,8 +117,13 @@ def run_agent_review(
         audit.record(
             "model_response", round=step, content=clip(message.content),
             thinking=clip(getattr(message, "thinking", None)),
-            tool_calls=tool_calls_of(message), **response_stats(response),
+            tool_calls=tool_calls_of(message), done_reason=getattr(response, "done_reason", None),
+            **response_stats(response),
         )
+        if on_incomplete is not None and (
+            getattr(response, "done_reason", None) == "length" or clock() >= deadline
+        ):
+            on_incomplete()
         return message
 
     def _final_answer() -> Message:
@@ -188,14 +195,25 @@ def run_agent_review(
                 status=status, result=result, result_sha256=sha256(result),
             )
             described = _describe(arguments if isinstance(arguments, Mapping) else str(arguments))
-            trace.append({
+            entry = {
                 "round": round_number,
                 "tool": name,
                 "arguments": described,
                 "ok": status == "ok",
                 "status": status,
                 "result_chars": len(result),
-            })
+            }
+            read = status == "ok" and name == "read_file"
+            if on_incomplete is not None and (
+                result.endswith("\n[Result truncated]") or (read and tools.read_truncated)
+            ):
+                on_incomplete()
+            if read and tools.last_read is not None:
+                # The lines the model actually received, for the gate's coverage report.
+                read_path, span = tools.last_read
+                entry["path"] = read_path
+                entry["lines"] = list(span) if span is not None else None
+            trace.append(entry)
             if control is not None:
                 control.progress(
                     "tool", tool=name if name in TOOL_NAMES else "unknown_tool", outcome=status,
@@ -207,6 +225,8 @@ def run_agent_review(
         audit.record("loop_stopped", reason="round limit reached", tool_calls=len(trace))
 
     # A limit was reached: one last call without tools, so the model must answer.
+    if on_incomplete is not None:
+        on_incomplete()
     history.append({"role": "user", "content": FINAL_ANSWER_PROMPT})
     return _final_answer(), trace
 

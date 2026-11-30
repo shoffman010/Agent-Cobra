@@ -29,6 +29,11 @@ class PreparedReview:
     pr_number: int | None = None
     changed_files: set[str] = field(default_factory=set)
     line_references: LineReferenceMap = field(default_factory=dict)
+    policy_review: bool = False
+    dependencies_complete: bool = True
+    # Return "change_risk" in the response. Opt-in: publishers installed before the
+    # field existed reject unknown response keys.
+    report_change_risk: bool = False
 
 
 def prepare_review(payload: object, allowed_repo: str) -> PreparedReview:
@@ -47,6 +52,10 @@ def prepare_review(payload: object, allowed_repo: str) -> PreparedReview:
         raise RequestError(f"Diff exceeds the {MAX_REVIEW_DIFF_CHARS}-character limit")
 
     dependencies = payload.get("dependencies")
+    dependencies_complete = (
+        isinstance(dependencies, str) and len(dependencies) <= MAX_DEPENDENCIES_CHARS
+        and not dependencies.rstrip().endswith("(more context omitted: size limit)")
+    )
     dependencies = dependencies[:MAX_DEPENDENCIES_CHARS] if isinstance(dependencies, str) else ""
     review_format = payload.get("review_format", "text")
     tools = None
@@ -61,10 +70,16 @@ def prepare_review(payload: object, allowed_repo: str) -> PreparedReview:
             messages, changed_files, line_references = structured_review_prompt(
                 payload, diff, dependencies,
             )
+            report_change_risk = payload.get("report_change_risk", False)
+            if type(report_change_risk) is not bool:
+                raise ValueError("Invalid report_change_risk flag")
             return PreparedReview(
                 messages, tools=tools, structured=True, pr_number=payload["pr_number"],
                 changed_files=changed_files,
                 line_references=line_references,
+                policy_review=payload.get("policy_review") is True,
+                dependencies_complete=dependencies_complete,
+                report_change_risk=report_change_risk,
             )
     except ValueError as error:
         raise RequestError(str(error)) from None

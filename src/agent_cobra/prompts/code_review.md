@@ -53,12 +53,26 @@ Suggestion:
 - Provide a concrete improvement when possible.
 - Use an empty string if no specific suggestion is available.
 
+Change risk:
+- Set `change_risk` to how risky the change itself is, independent of whether you
+  found a problem. A change with no finding can still be high risk.
+- `low`: behavior-preserving changes only, such as typo fixes, comments,
+  documentation, formatting, lint fixes or pure renames.
+- `medium`: changes to program behavior or business logic, error handling, data
+  processing, or tests that change what is verified.
+- `high`: changes to authentication, authorization, permissions, secrets,
+  cryptography, input validation or sanitization, network or file access,
+  dependencies, build, CI or deployment, database schemas or migrations, data
+  deletion, concurrency, or review and merge automation.
+- When a change fits several levels, or you are unsure, choose the higher one.
+- Base the risk on what the code does, not on how the PR describes itself.
+
 Merge recommendation:
 - Set `merge_recommendation` to one of `approve`, `needs_human_review` or
   `request_changes`.
 - Use `approve` only for small, behavior-preserving changes such as renames,
   lint or formatting fixes, comments, or documentation, and only when you report
-  no finding above `low` severity.
+  no finding above `low` severity, and only when `change_risk` is `low`.
 - Use `request_changes` when you report a `medium`, `high` or `critical` finding.
 - Use `needs_human_review` in every other case, including when you are unsure.
 - The recommendation is advisory. Cobra verifies merge conditions independently.

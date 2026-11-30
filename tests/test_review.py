@@ -169,6 +169,7 @@ def request_live_review(pr_payload, post_json):
 
     remote_url = os.getenv("COBRA_URL", "").strip()
     if remote_url:
+        # Prefer the remote Cobra server when a URL is configured.
         try:
             result = request_review.request_review(remote_url, token, pr_payload)
         except ValueError as error:

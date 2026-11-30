@@ -5,9 +5,10 @@ import json
 import os
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, strftime
 
 from agent_cobra.chat import ollama_client
+from agent_cobra.review.audit import open_audit
 from agent_cobra.review.jobs import ReviewFailure
 from agent_cobra.review.request import prepare_review
 from agent_cobra.review.runner import run_prepared_review
@@ -29,11 +30,14 @@ def main() -> None:
         review = prepare_review(demo_payload(args.base, args.head), allowed_repo="")
         model = os.environ["OLLAMA_MODEL"]
         client = ollama_client()
+        audit = open_audit(f"demo-{strftime('%Y%m%d-%H%M%S')}")
         try:
             print(f"Reviewing {args.base}..{args.head} with {model}", flush=True)
-            result = run_prepared_review(client, model, review, on_step=show)
+            result = run_prepared_review(client, model, review, on_step=show, audit=audit)
         finally:
             client.close()
+            if audit.enabled:
+                print(f"Audit trail: {audit.path}  (make audit JOB={audit.audit_id})", flush=True)
     except ReviewFailure as error:
         raise SystemExit(str(error)) from None
     except (ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):

@@ -37,6 +37,7 @@ class JobControl:
     deadline: float
     cancelled: Event = field(default_factory=Event)
     on_progress: Callable[[dict], None] | None = None
+    job_id: str | None = None  # names the job's audit file; None for inline reviews
 
     def progress(self, kind: str, **fields: str | int) -> None:
         if self.on_progress is not None:
@@ -82,7 +83,7 @@ class ReviewJobs:
             if active >= MAX_ACTIVE or len(self._jobs) >= MAX_STORED:
                 return None
             job_id = uuid4().hex
-            control = JobControl(now + JOB_DEADLINE)
+            control = JobControl(now + JOB_DEADLINE, job_id=job_id)
             control.on_progress = partial(self._record_progress, job_id)
             job = ReviewJob(control, now, pr_number)
             job.future = self._executor.submit(self._run, job_id, job, review)

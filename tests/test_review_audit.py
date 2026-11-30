@@ -115,14 +115,21 @@ def test_tool_calls_record_full_arguments_and_result(audit_dir):
     assert tool["result_sha256"] == sha256(tool["result"])
 
 
-def test_rejected_and_repeated_calls_are_recorded(audit_dir):
+def test_rejected_and_repeated_calls_are_recorded(audit_dir, capsys):
+    from scripts.audit_replay import replay
+
     log, _ = run_audited(
         audit_dir,
         asks(call("read_file", {"path": "../secret"}), call("list_files", {}), call("list_files", {})),
         says("done"),
     )
-    statuses = [e["status"] for e in events_of(log) if e["event"] == "tool_call"]
-    assert statuses == ["rejected", "ok", "repeated"]
+    events = events_of(log)
+    calls = [event for event in events if event["event"] == "tool_call"]
+    assert [event["status"] for event in calls] == ["rejected", "ok", "repeated"]
+    assert calls[0]["arguments"] == {}
+    assert calls[0]["security_code"]
+    assert replay(log.path, events)
+    assert "rejected: not a tool run" in capsys.readouterr().out
 
 
 def test_loop_stop_reason_is_recorded(audit_dir):

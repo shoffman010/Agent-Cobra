@@ -10,8 +10,16 @@ All files are subject to the snapshot limits.
 """
 import argparse
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
+from runpy import run_path
+
+# Load only the installed policy file from the trusted checkout. The workflow
+# runs this script in isolated mode and never imports from the PR checkout.
+_POLICY_PATH = Path(__file__).resolve().parents[1] / "src/agent_cobra/snapshot_paths.py"
+snapshot_path_allowed = run_path(str(_POLICY_PATH))["snapshot_path_allowed"]
 
 TEXT_SUFFIXES = (
     ".py", ".pyi", ".md", ".txt", ".toml", ".cfg", ".ini", ".yaml", ".yml", ".json",
@@ -37,8 +45,9 @@ def main() -> None:
 
 
 def build(commit: str, base: str | None, max_total: int, max_file: int) -> dict:
+    commit = resolve_commit(commit)
     blobs = text_blobs(commit)
-    first = changed_paths(base, commit) if base else set()
+    first = changed_paths(resolve_commit(base), commit) if base else set()
     # Changed files first (in path order), then the rest (in path order).
     blobs.sort(key=lambda blob: (blob[0] not in first, blob[0]))
 
@@ -64,6 +73,10 @@ def build(commit: str, base: str | None, max_total: int, max_file: int) -> dict:
     return {"files": files, "omitted": omitted}
 
 
+def resolve_commit(ref: str) -> str:
+    return git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode("ascii").strip()
+
+
 def changed_paths(base: str, head: str) -> set[str]:
     out = git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", f"{base}...{head}", "--")
     return {p.decode("utf-8", "replace") for p in out.split(b"\0") if p}
@@ -79,8 +92,13 @@ def text_blobs(commit: str) -> list[tuple[str, str, int | None]]:
             continue
         meta, _, raw_path = entry.partition(b"\t")
         mode, kind, sha, size = meta.split()
-        path = raw_path.decode("utf-8", "replace")
-        if kind != b"blob" or mode == b"120000" or not wanted(path):  # skip symlinks too
+        if kind != b"blob" or mode not in {b"100644", b"100755"}:
+            continue
+        try:
+            path = raw_path.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if not snapshot_path_allowed(path) or not wanted(path):
             continue
         blobs.append((path, sha.decode(), None if size == b"-" else int(size)))
     return blobs
@@ -92,7 +110,12 @@ def wanted(path: str) -> bool:
 
 
 def git(*args: str) -> bytes:
-    return subprocess.run(["git", *args], capture_output=True, check=True).stdout
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+    env.update(
+        GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0",
+        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+    )
+    return subprocess.run(["git", *args], capture_output=True, check=True, env=env).stdout
 
 
 if __name__ == "__main__":

@@ -4,6 +4,44 @@ Cobra validates tool arguments before dispatch and uses read-only tools against 
 bounded snapshot. Store host credentials in `.env`, which Git ignores. Keep only
 safe defaults in `.env.example`.
 
+## Tool authorization
+
+- The review agent has seven registered tools: `list_files`, `read_file`,
+  `grep`, `find_callers`, `get_definition`, `get_diff`, and `find_tests`.
+  Application code validates the name and the full argument object before
+  dispatch. Types, lengths, line bounds, allowed fields and required fields are
+  enforced. Numeric strings and booleans are rejected as line numbers.
+- Each review gets a read-only copy of its authorized snapshot. Exact paths
+  must match a key in that snapshot. Directory and glob filters operate on the
+  same keys. Requests cannot select a repository, commit, host path or URL.
+  Set `COBRA_REPO=owner/repository` to enforce the repository identity at HTTP
+  ingress. The authenticated publisher is trusted to supply the matching diff,
+  commit and snapshot. The host does not independently fetch or attest Git
+  objects for arbitrary API requests.
+- Path lookups use literal Git-relative strings. They reject absolute and
+  traversal components, drive prefixes, backslashes, percent escapes,
+  control characters and ambiguous Unicode spellings. The snapshot builder
+  resolves the supplied revisions to commits and reads regular blobs by
+  object ID. It skips symlinks and submodules. Git replacement objects and
+  lazy fetching are disabled. Tools do not resolve symlinks on disk, run
+  shell commands, fetch network data, or mutate repositories.
+- Both the builder and the host deny known sensitive paths, including private
+  environment files, credential directories and private-key filenames. Named
+  environment templates are allowed for placeholders. This path policy is
+  not a content scanner. An allowed file, the supplied PR diff, or dependency
+  context may contain sensitive text. Keep real credentials out of submitted
+  content and retain secret scanning.
+- Tool output is capped at 4,000 characters per result and 12,000 characters
+  across the default review loop. The snapshot has separate file and character
+  limits. Rejected and repeated calls consume the call budget. Truncation or
+  budget exhaustion is captured as incomplete review evidence where applicable.
+- Denials return structured codes such as `unknown_tool`,
+  `invalid_arguments` and `path_denied`. Existing trace and monitor events
+  use fixed tool labels and reason codes. Rejected arguments and arbitrary
+  tool names are omitted, and search text is redacted from the trace.
+  Application code owns these restrictions even if reviewed content tells the
+  model to act differently.
+
 ## Mandatory merge policy
 
 `cobra-policy` is a commit status on the exact pull request head SHA and runs

@@ -6,6 +6,7 @@ from agent_cobra.review.tools import (
     MAX_RESULT_CHARS,
     MAX_SNAPSHOT_CHARS,
     TOOL_NAMES,
+    TOOL_SCHEMAS,
     ReviewTools,
     ToolError,
     parse_snapshot,
@@ -74,9 +75,9 @@ def test_read_file_returns_numbered_lines(tools):
     )
 
 
-def test_read_file_caps_lines_and_accepts_numeric_strings():
+def test_read_file_caps_default_range():
     tools = ReviewTools({"big.py": "\n".join(f"x{i} = {i}" for i in range(1, 501))})
-    out = tools.run("read_file", {"path": "big.py", "start_line": "1"})
+    out = tools.run("read_file", {"path": "big.py", "start_line": 1})
     assert f"lines 1-{MAX_READ_LINES} of 500" in out
     assert f"{MAX_READ_LINES + 1}:" not in out
 
@@ -189,6 +190,7 @@ def test_invalid_requests_raise_tool_error(tools, name, arguments, message):
 
 
 def test_every_schema_has_a_handler(tools):
+    assert {schema["function"]["name"] for schema in TOOL_SCHEMAS} == TOOL_NAMES
     for name in TOOL_NAMES:
         assert callable(getattr(tools, f"_{name}"))
 
@@ -354,7 +356,7 @@ def test_warning_survives_the_size_cap():
     huge_function = "def f():\n" + "    x = 1\n" * 1_000  # source far above the result cap
     tools = ReviewTools({"big.py": huge_function}, omitted=1)
     out = tools.run("get_definition", {"symbol": "f"})
-    assert len(out) <= MAX_RESULT_CHARS + len("\n[Result truncated]")
+    assert len(out) <= MAX_RESULT_CHARS
     assert "[Result truncated]" in out
     assert out.endswith("Results may be missing.]")
 
@@ -365,3 +367,81 @@ def test_snapshot_omitted_count():
     for bad in (-1, True, "3", 1.5):
         with pytest.raises(ValueError):
             snapshot_omitted({"files": {}, "omitted": bad})
+
+
+@pytest.mark.parametrize(("tool", "arguments", "code"), [
+    ("run_shell", {"command": "example"}, "unknown_tool"),
+    ("write_file", {"path": "src/pkg/items.py", "content": "new"}, "unknown_tool"),
+    ("_python_trees", {}, "unknown_tool"),
+    ("x" * 1_000, {}, "unknown_tool"),
+    ("list_files", {"repository": "other/project"}, "invalid_arguments"),
+    ("read_file", {"path": "src/pkg/items.py", "repo": "other/project"}, "invalid_arguments"),
+    ("grep", {"text": ["items"]}, "invalid_arguments"),
+    ("grep", {"text": "x" * 201}, "invalid_arguments"),
+    ("grep", {"text": "items", "path_glob": None}, "invalid_arguments"),
+    ("find_callers", {"symbol": "s" * 129}, "invalid_arguments"),
+    ("read_file", {"path": "x" * 501}, "invalid_arguments"),
+    ("read_file", {"path": "src/pkg/items.py", "start_line": "2"}, "invalid_arguments"),
+    ("read_file", {"path": "src/pkg/items.py", "end_line": 2.0}, "invalid_arguments"),
+    ("read_file", {"path": "src/pkg/items.py", "start_line": -2}, "invalid_arguments"),
+    ("read_file", {"path": "src/pkg/items.py", "end_line": 10**50}, "invalid_arguments"),
+    ("read_file", {"path": "src/pkg/items.py", "start_line": 1, "end_line": 201}, "invalid_arguments"),
+    ("list_files", {"directory": "../src"}, "path_denied"),
+    ("grep", {"text": "items", "path_glob": "/private/*"}, "path_denied"),
+    ("find_tests", {"path": "other/project/app.py"}, "path_denied"),
+    ("get_diff", {"path": ".env"}, "path_denied"),
+])
+def test_tool_boundary_rejects_unauthorized_requests(tools, tool, arguments, code):
+    with pytest.raises(ToolError) as rejected:
+        tools.run(tool, arguments)
+    assert rejected.value.code == code
+
+
+@pytest.mark.parametrize("path", [
+    "../secret.txt", "/secret.txt", "C:/private.txt", r"..\private.txt",
+    r"\\host\share\private.txt", "src/%2e%2e/private.txt", "src/%252e%252e/private.txt",
+    "src/．．/private.txt", "src∕private.txt", "src/\u202efile.py", "src/\ud800.py",
+    ".env", "config/.ENV.production", "config/credentials.json", ".ssh/config",
+    "src/secret.pem", ".git/config",
+])
+def test_path_policy_matches_at_snapshot_load_and_tool_dispatch(tools, path):
+    with pytest.raises(ValueError, match="Invalid snapshot file"):
+        parse_snapshot({"files": {path: "private"}})
+    with pytest.raises(ToolError) as rejected:
+        tools.run("read_file", {"path": path})
+    assert rejected.value.code == "path_denied"
+
+
+def test_snapshot_is_a_read_only_copy_and_paths_are_literal():
+    files = {"src/café.py": "x = 1", ".env.example": "TOKEN=placeholder"}
+    authorized = ReviewTools(files)
+    files["src/café.py"] = "changed"
+    files["later.py"] = "added after authorization"
+
+    assert "x = 1" in authorized.run("read_file", {"path": "src/café.py"})
+    assert ".env.example" in authorized.run("list_files", {})
+    with pytest.raises(TypeError):
+        authorized.files["later.py"] = "injected"
+    for denied in ("later.py", "src/cafe\u0301.py", "src/CAFÉ.py"):
+        with pytest.raises(ToolError, match="not in the snapshot"):
+            authorized.run("read_file", {"path": denied})
+
+
+def test_diff_lookup_cannot_return_a_different_path_with_matching_header_suffix():
+    diff = (
+        "diff --git a/.env b/src/items.py\n"
+        "--- a/.env\n+++ b/src/items.py\n@@ -1 +1 @@\n-private\n+public\n"
+        "diff --git a/src/items.py b/src/items.py\n"
+        "--- a/src/items.py\n+++ b/src/items.py\n@@ -1 +1 @@\n-old\n+safe\n"
+    )
+    tool = ReviewTools({"src/items.py": "safe"}, diff)
+    assert "+safe" in tool.run("get_diff", {"path": "src/items.py"})
+    assert "private" not in tool.run("get_diff", {"path": "src/items.py"})
+
+
+def test_repository_binding_rejects_foreign_snapshot_before_tool_construction():
+    from agent_cobra.review.request import RequestError, prepare_review
+
+    with pytest.raises(RequestError) as rejected:
+        prepare_review({"repository": "other/project", "snapshot": {"files": {"x.py": "x"}}}, "owner/project")
+    assert rejected.value.status == 403

@@ -198,9 +198,10 @@ def replay(events_path: Path, events: list[dict]) -> bool:
     for event in calls:
         label = (f"round {event.get('round')}: {event.get('tool')} "
                  f"{json.dumps(event.get('arguments'), sort_keys=True)}")
-        if event.get("status") in ("repeated", "skipped"):
-            # Decided by the loop (duplicate or budget), not by running a tool.
-            print(f"  -     {label} ({event.get('status')}: not a tool run)")
+        status = event.get("status")
+        if status in ("repeated", "skipped") or (status == "rejected" and event.get("security_code")):
+            # The loop logs these outcomes without a replayable tool invocation.
+            print(f"  -     {label} ({status}: not a tool run)")
             continue
         try:
             result = tools.run(event.get("tool"), event.get("arguments"))

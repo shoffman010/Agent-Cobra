@@ -8,14 +8,14 @@ gets one last call without tools and must answer with what it has.
 """
 import json
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ollama import Client, Message
 
 from .audit import NO_AUDIT, AuditLog, clip, response_stats, sha256, tool_calls_of
 from .jobs import JobControl
-from .tools import TOOL_NAMES, TOOL_SCHEMAS, ReviewTools, ToolError
+from .tools import TOOL_NAMES, TOOL_SCHEMAS, TRUNCATION_MARKER, ReviewTools, ToolError
 from .validation import parse_review_envelope
 
 AGENT_INSTRUCTIONS = """
@@ -46,6 +46,7 @@ class AgentLimits:
     max_rounds: int = 6  # model turns that may request tools
     max_tool_calls: int = 12  # tool calls in total
     time_budget: float = 60.0  # seconds for tool exploration
+    max_tool_context_chars: int = 12_000
 
 
 def run_agent_review(
@@ -65,9 +66,8 @@ def run_agent_review(
     """Run the agent loop. Returns the final answer and a trace of every tool call.
 
     `on_step`, if given, receives a one-line description of each step as it happens
-    (tool names, arguments and result sizes only; never file contents).
-    `audit` receives the full record: every model request and answer, and every tool
-    call with its complete arguments and result.
+    (tool labels, sanitized arguments and result sizes).
+    `audit` records model calls, tool outcomes, and the feedback sent to the model.
     """
     options = {"num_ctx": 32_768}
     if output_schema is not None:
@@ -84,7 +84,9 @@ def run_agent_review(
     history: list[Message | dict[str, str]] = with_agent_instructions(messages)
     trace: list[dict] = []
     calls_used = 0
-    seen: dict[str, int] = {}  # tool call -> round it was first made in
+    seen: dict[tuple[str, tuple], int] = {}  # authorized calls only
+    context_left = limits.max_tool_context_chars
+    context_exhausted = False
     started = clock()
     deadline = started + limits.time_budget
     left_out = f" ({tools.omitted} left out: snapshot incomplete)" if tools.omitted else ""
@@ -93,7 +95,8 @@ def run_agent_review(
     audit.record(
         "agent_started", snapshot_files=len(tools.files), snapshot_omitted=tools.omitted,
         limits={"max_rounds": limits.max_rounds, "max_tool_calls": limits.max_tool_calls,
-                "time_budget": limits.time_budget},
+                "time_budget": limits.time_budget,
+                "max_tool_context_chars": limits.max_tool_context_chars},
     )
 
     def finished(reason: str) -> None:
@@ -147,6 +150,9 @@ def run_agent_review(
         if calls_used >= limits.max_tool_calls:
             stopped("tool call budget used up")
             break
+        if context_exhausted or context_left <= 0:
+            stopped("tool context budget used up")
+            break
 
         if control is not None:
             control.progress("round", round=round_number)
@@ -166,59 +172,81 @@ def run_agent_review(
             return _final_answer(), trace
 
         report(f"round {round_number}: model requested {len(answer.tool_calls)} tool call(s)")
-        history.append(answer)
-        for call in answer.tool_calls:
+        safe_calls: list[Message.ToolCall] = []
+        feedback: list[Message] = []
+        # Handle at most the remaining quota and one skipped call to explain the limit.
+        for call in answer.tool_calls[:limits.max_tool_calls - calls_used + 1]:
             checkpoint()
-            name, arguments = call.function.name, call.function.arguments
-            key = _call_key(name, arguments)
+            raw_name = call.function.name
+            name = raw_name if isinstance(raw_name, str) and len(raw_name) <= 32 and raw_name in TOOL_NAMES else "unknown_tool"
+            arguments: dict = {}
+            code = None
             if calls_used >= limits.max_tool_calls:
                 result, status = "Tool budget used up. No result.", "skipped"
-            elif key in seen:
-                # Same tool with the same arguments: don't run it again or repeat the
-                # (possibly long) result; point the model back to the earlier one.
-                calls_used += 1  # still costs budget, so a stuck model can't loop forever
-                result, status = (
-                    f"Repeated request: you already called {name} with these arguments "
-                    f"in round {seen[key]}. Use that result or try a different request."
-                ), "repeated"
+            elif context_exhausted:
+                result, status, code = "Tool context budget used up.", "skipped", "context_budget"
             else:
                 calls_used += 1
-                seen[key] = round_number
                 try:
-                    result, status = tools.run(name, arguments), "ok"
+                    arguments = tools.authorize(raw_name, call.function.arguments)
+                    key = (name, tuple(sorted(arguments.items())))
+                    if key in seen:
+                        result, status = (
+                            f"Repeated request: you already called {name} with these arguments "
+                            f"in round {seen[key]}. Use that result or try a different request."
+                        ), "repeated"
+                    else:
+                        result, status = tools.run(name, arguments), "ok"
+                        seen[key] = round_number
                 except ToolError as error:
-                    result, status = f"Tool request rejected: {error}", "rejected"
-            history.append(Message(role="tool", tool_name=name, content=result))
+                    arguments = {}
+                    code = error.code
+                    result = json.dumps({"error": code, "message": str(error)})
+                    status = "rejected"
+
+            if len(result) > context_left:
+                context_exhausted = True
+                if status != "rejected":
+                    status, code = "skipped", "context_budget"
+                fallback = json.dumps({"error": code})
+                result = fallback if len(fallback) <= context_left else ""
+            context_left -= len(result)
+
+            safe_calls.append(Message.ToolCall(function=Message.ToolCall.Function(
+                name=name, arguments=arguments,
+            )))
+            feedback.append(Message(role="tool", tool_name=name, content=result))
             audit.record(
-                "tool_call", round=round_number, tool=name,
-                arguments=dict(arguments) if isinstance(arguments, Mapping) else str(arguments),
+                "tool_call", round=round_number, tool=name, arguments=arguments,
                 status=status, result=result, result_sha256=sha256(result),
+                security_code=code,
             )
-            described = _describe(arguments if isinstance(arguments, Mapping) else str(arguments))
+            displayed = {**arguments, "text": "[redacted]"} if "text" in arguments else arguments
+            described = _describe(displayed)
             entry = {
-                "round": round_number,
-                "tool": name,
-                "arguments": described,
-                "ok": status == "ok",
-                "status": status,
-                "result_chars": len(result),
+                "round": round_number, "tool": name, "arguments": described,
+                "ok": status == "ok", "status": status, "result_chars": len(result),
             }
+            if code:
+                entry["security_code"] = code
             read = status == "ok" and name == "read_file"
             if on_incomplete is not None and (
-                result.endswith("\n[Result truncated]") or (read and tools.read_truncated)
+                result.endswith(TRUNCATION_MARKER) or (read and tools.read_truncated) or status == "skipped"
             ):
                 on_incomplete()
             if read and tools.last_read is not None:
-                # The lines the model actually received, for the gate's coverage report.
                 read_path, span = tools.last_read
                 entry["path"] = read_path
                 entry["lines"] = list(span) if span is not None else None
             trace.append(entry)
+            outcome = f"{status} ({code})" if code else status
             if control is not None:
-                control.progress(
-                    "tool", tool=name if name in TOOL_NAMES else "unknown_tool", outcome=status,
-                )
-            report(f"round {round_number}: {name} {described} -> {status}, {len(result)} chars")
+                control.progress("tool", tool=name, outcome=outcome)
+            report(f"round {round_number}: {name} {described} -> {outcome}, {len(result)} chars")
+            if context_exhausted:
+                break
+
+        history.extend((answer.model_copy(update={"tool_calls": safe_calls}), *feedback))
 
     else:
         # All rounds were used without the model answering (no `break` above).
@@ -239,18 +267,6 @@ def with_agent_instructions(messages: list[dict[str, str]]) -> list[dict[str, st
     return [{"role": "system", "content": AGENT_INSTRUCTIONS}, *messages]
 
 
-def _describe(arguments: object) -> str:
-    try:
-        text = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
-    except (TypeError, ValueError):
-        text = repr(arguments)
+def _describe(arguments: dict) -> str:
+    text = json.dumps(arguments, ensure_ascii=True, sort_keys=True)
     return text if len(text) <= 200 else text[:200] + "…"
-
-
-def _call_key(name: str, arguments: object) -> str:
-    """Identity of a tool call, so the same request can be recognised when repeated."""
-    try:
-        text = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
-    except (TypeError, ValueError):
-        text = repr(arguments)
-    return f"{name}:{text}"

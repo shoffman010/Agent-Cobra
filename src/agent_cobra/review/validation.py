@@ -33,6 +33,8 @@ def parse_review(
     content: str,
     changed_files: set[str],
     line_references: Mapping[tuple[str, str], tuple[int, str]],
+    *,
+    report_completeness: bool = False,
 ) -> dict | None:
     """Parse LLM JSON, drop invalid inline findings, and normalize valid ones.
 
@@ -94,12 +96,15 @@ def parse_review(
         logger.warning("Change risk is %s; recommendation changed to needs_human_review", change_risk)
         merge_recommendation = "needs_human_review"
 
-    return {
+    response = {
         "review": review_text,
         "inline_findings": valid_findings,
         "merge_recommendation": merge_recommendation,
         "change_risk": change_risk,
     }
+    if report_completeness:
+        response["policy_review_complete"] = rejected == 0
+    return response
 
 
 def parse_review_envelope(content: str) -> tuple[str, list, str, str] | None:

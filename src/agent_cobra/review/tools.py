@@ -33,10 +33,12 @@ class ReviewTools:
     # Set by a successful read_file: (path, (first, last)) for the lines returned in
     # full, or (path, None) when no line was returned in full. Cleared on every run().
     last_read: tuple[str, tuple[int, int] | None] | None = field(default=None, init=False)
+    read_truncated: bool = field(default=False, init=False)
 
     def run(self, name: str, arguments: object) -> str:
         """Run one tool call. Raises ToolError for requests the model got wrong."""
         self.last_read = None
+        self.read_truncated = False
         result = self._run(name, arguments)
         if self.omitted and name in SEARCH_TOOLS:
             # Searches can miss matches in left-out files: say so, and keep room for
@@ -77,8 +79,9 @@ class ReviewTools:
         end = _line(arguments, "end_line") or start + MAX_READ_LINES - 1
         if end < start:
             raise ToolError("'end_line' must not be before 'start_line'.")
-        end = min(end, start + MAX_READ_LINES - 1)
         lines = self.files[path].splitlines()
+        requested_end = min(end, len(lines))
+        end = min(requested_end, start + MAX_READ_LINES - 1)
         if start > len(lines):
             self.last_read = (path, None)
             return f"{path} has only {len(lines)} lines."
@@ -93,6 +96,7 @@ class ReviewTools:
             if used > budget:
                 break
             numbered.append(entry)
+        self.read_truncated = start + len(numbered) - 1 < requested_end
         if not numbered:
             # The first line alone is longer than the limit. Return its beginning and
             # say so: the header must not claim the line, and it does not count as read.

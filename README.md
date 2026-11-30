@@ -211,47 +211,44 @@ these conditions must hold:
    copies, or changes the mode of no file and has no binary, symlink or
    submodule changes; and every changed file is in the snapshot available to
    Cobra's tools.
-5. All required checks pass. GitHub auto-merge waits for them.
+5. Cobra published a mandatory `cobra-policy` PASS for this head and GitHub
+   permits the merge under its required checks.
 6. The PR head is still the analyzed commit. The gate compares SHAs, and
    `gh pr merge --match-head-commit` pins the merge to that commit.
 7. Branch protection allows the merge. Cobra never uses `--admin`, so required
    approvals and other rules still apply.
 
-The snapshot condition does not mean the model read each file. The gate
-summary has an informational coverage table with three levels per changed file:
+The coverage table records what was available and what the agent received.
 
 | Level | Meaning |
 | --- | --- |
 | Snapshot | The file is available to the agent's tools. |
-| Context | What the model received: the full diff is always in the prompt; file lines come from `read_file` calls in the agent trace. |
+| Context | What the model received: the diff and file lines from `read_file` calls in the agent trace. |
 | Review | Whether the change was really analyzed. This cannot be verified, so it is always `not verifiable`. |
 
-Coverage does not affect eligibility. Even full context does not prove that the
-model analyzed every change or found every defect.
+The table is informational. It cannot verify whether the model analyzed
+every change. The mandatory policy separately checks review completeness.
 
-The gate runs in the read-only `review` job without a token. A separate
-`merge-gate` job holds the write permission. It enables squash auto-merge when
-the gate passes. Otherwise it disables any existing auto-merge, so approval
-never carries over to a new commit.
+The optional gate evaluates local inputs without a token. A separate job
+handles GitHub auto-merge after the mandatory policy has published PASS.
+When the optional gate fails, Cobra withdraws an existing auto-merge request.
 
 To turn it on for a repository:
 
 1. In **Settings > General**, enable **Allow auto-merge** and **Allow squash merging**.
-2. Add a branch protection rule or ruleset for the default branch. Require the
-   `review` and `merge-gate` checks from **Cobra PR review**, **Gitleaks**, and
-   the project's own test checks.
+2. Configure and require `cobra-policy` from the dedicated App as described in
+   [SAFETY.md](SAFETY.md#mandatory-merge-policy). Keep Gitleaks and the project's
+   existing required checks.
 3. Set the repository variable with
    `gh variable set COBRA_AUTO_MERGE --body true --repo OWNER/REPO`.
    Remove it or set another value to turn the feature off.
 
 Add the `cobra:no-auto-merge` label to keep a PR out of auto-merge. A merge
 made with the workflow's `GITHUB_TOKEN` does not start `push` workflows on the
-default branch. Restart the host after updating so the model returns a
-recommendation and change risk. Target repositories also need
-`scripts/auto_merge_gate.py` and the updated workflow from `make install-ci`.
-The updated workflow asks for `change_risk` with `report_change_risk: true`;
-until the host is restarted it gets none, and the gate keeps the PR out of
-auto-merge. Workflows installed earlier keep publishing reviews unchanged.
+default branch. Restart the host after updating so it can report review
+completeness and change risk. Use `make install-ci` to install the updated
+workflow and scripts in a target repository. The workflow requests both
+fields explicitly. A host that omits either field cannot authorize auto-merge.
 
 ### Test a review through the host
 

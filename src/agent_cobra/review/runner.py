@@ -49,6 +49,12 @@ def run_prepared_review(
 ) -> dict:
     schema = REVIEW_SCHEMA if review.structured else None
     trace = None
+    review_complete = review.tools is not None and review.dependencies_complete
+
+    def mark_incomplete() -> None:
+        nonlocal review_complete
+        review_complete = False
+
     report = on_step if on_step is not None else LOGGER.info
     try:
         if review.tools is None:
@@ -62,15 +68,24 @@ def run_prepared_review(
             answer, trace = run_agent_review(
                 client, model, review.messages, review.tools,
                 output_schema=schema, control=control, on_step=report,
+                on_incomplete=mark_incomplete if review.policy_review else None,
             )
     except (ConnectionError, HTTPError, ResponseError, ValueError):
         raise ReviewFailure("Ollama request failed") from None
 
     reply = reply_text(answer)
     if review.structured:
-        response = parse_review(reply, review.changed_files, review.line_references)
+        response = parse_review(
+            reply, review.changed_files, review.line_references,
+            report_completeness=review.policy_review,
+        )
         if response is None:
             raise ReviewFailure("Ollama returned invalid review JSON")
+        if review.policy_review:
+            response["policy_review_complete"] = (
+                response["policy_review_complete"] and review_complete
+                and trace is not None and all(event["status"] in {"ok", "repeated"} for event in trace)
+            )
         if not review.report_change_risk:
             # The risk is already applied to merge_recommendation; older clients
             # reject unknown keys, so send the field only when asked for it.

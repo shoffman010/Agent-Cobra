@@ -17,7 +17,8 @@ The snapshot check proves only that every changed file was available to Cobra's
 tools. The summary also reports, for information, how much of each file the
 model actually received. Neither proves that the model analyzed every change.
 
-Required checks and branch protection are enforced later by GitHub auto-merge.
+The workflow separately requires a published mandatory policy PASS for this head.
+GitHub enforces the repository’s required checks and branch protection.
 This script uses only the standard library, makes no network requests and never
 receives a GitHub token. Any invalid input makes the PR ineligible.
 """
@@ -526,7 +527,7 @@ def summary_markdown(decision: dict[str, Any]) -> str:
     verdict = (
         "eligible: GitHub auto-merge can be enabled"
         if decision.get("eligible") is True
-        else "not eligible: a human must merge this PR"
+        else "not eligible: automatic merging will not be requested"
     )
     rows = [
         f"| {check['name']} | {'pass' if check['passed'] else 'fail'} | {check['detail']} |"

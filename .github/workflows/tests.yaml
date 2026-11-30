@@ -1,0 +1,41 @@
+name: Tests
+
+# Runs the test suite on every pull request and on pushes to main.
+# This runs the PR's own code, so it uses `pull_request` (not `pull_request_target`):
+# no repository secrets, and a read-only token.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to the same PR cancels the older, now outdated run.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        run: pipx install uv==0.12.1
+
+      - name: Install dependencies
+        # --locked fails if uv.lock is out of date with pyproject.toml.
+        run: uv sync --locked
+
+      - name: Run tests
+        # --no-env-file: tests must not depend on a developer's .env.
+        # The live Ollama review test is skipped unless COBRA_LIVE_REVIEW=1.
+        run: uv run --locked --no-env-file python -m pytest -q

@@ -23,15 +23,17 @@ from agent_cobra.review.agent import (
 )
 from agent_cobra.review.jobs import JobControl, JobStopped
 from agent_cobra.review.tools import TOOL_SCHEMAS, ReviewTools
+from agent_cobra.review.trust import evidence_message, unwrap
 from scripts import request_review
 
 FILES = {
     "src/items.py": "def load_items():\n    return None\n",
     "src/report.py": "from .items import load_items\n\nfor item in load_items():\n    print(item)\n",
 }
+# Repository data always reaches the model inside an evidence envelope (trust.py).
 MESSAGES = [
     {"role": "system", "content": "Review the diff."},
-    {"role": "user", "content": "diff here"},
+    {"role": "user", "content": evidence_message("pull_request", "diff here")},
 ]
 
 
@@ -60,7 +62,12 @@ def tools():
 
 
 def tool_messages(chat_call):
-    return [m for m in chat_call.kwargs["messages"] if isinstance(m, Message) and m.role == "tool"]
+    """Tool messages sent to the model, with their evidence envelope unwrapped, so tests
+    compare the exact tool output that reached the model."""
+    return [
+        m.model_copy(update={"content": unwrap(m.content)["content"]})
+        for m in chat_call.kwargs["messages"] if isinstance(m, Message) and m.role == "tool"
+    ]
 
 
 # --- the loop ---------------------------------------------------------------------

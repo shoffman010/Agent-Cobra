@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Mapping
 
@@ -16,6 +17,8 @@ from .schema import (
     REVIEW_SCHEMA,
     SEVERITIES,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 _LINE_REF_RE = re.compile(r"^[LR][1-9][0-9]*$")
 _STRING_LIMITS = {
@@ -70,24 +73,17 @@ def validate_review(
         risk = DEFAULT_CHANGE_RISK
 
     findings = {}
-    for finding in review["inline_findings"]:
-        if not isinstance(finding, dict):
-            reasons.append("invalid_finding_schema")
-            continue
-        path, line_ref = finding.get("path"), finding.get("line_ref")
-        if not isinstance(path, str) or path not in changed_files:
-            reasons.append("invalid_finding_path")
-            continue
-        if not isinstance(line_ref, str) or (path, line_ref) not in line_references:
-            reasons.append("invalid_finding_coordinate")
-            continue
+    for index, finding in enumerate(review["inline_findings"]):
         normalized = _normalize_finding(finding, changed_files, line_references)
         if normalized is None:
-            reasons.append("invalid_finding_schema")
+            reason = _finding_rejection_reason(finding, changed_files, line_references)
+            LOGGER.warning("Skipping invalid inline finding at index %d (%s)", index, reason)
+            reasons.append(reason)
             continue
         coordinate = (normalized["path"], normalized["line"], normalized["side"])
         previous = findings.get(coordinate)
         if previous is not None:
+            LOGGER.warning("Resolving duplicate inline finding at index %d", index)
             reasons.append("duplicate_finding_coordinate")
             if SEVERITIES.index(previous["severity"]) <= SEVERITIES.index(normalized["severity"]):
                 continue
@@ -139,6 +135,17 @@ def _decode_envelope(content: str) -> dict:
     if not isinstance(findings, list) or len(findings) > 20:
         raise InvalidReview("invalid_model_schema")
     return review
+
+
+def _finding_rejection_reason(finding: object, changed_files: set[str], line_references: Mapping) -> str:
+    if not isinstance(finding, dict):
+        return "invalid_finding_schema"
+    path, line_ref = finding.get("path"), finding.get("line_ref")
+    if not isinstance(path, str) or path not in changed_files:
+        return "invalid_finding_path"
+    if not isinstance(line_ref, str) or (path, line_ref) not in line_references:
+        return "invalid_finding_coordinate"
+    return "invalid_finding_schema"
 
 
 def _normalize_finding(

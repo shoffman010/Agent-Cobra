@@ -159,18 +159,27 @@ def run_agent_review(
                     result, status = tools.run(name, arguments), "ok"
                 except ToolError as error:
                     result, status = f"Tool request rejected: {error}", "rejected"
-            if on_incomplete is not None and result.endswith("\n[Result truncated]"):
-                on_incomplete()
             history.append(Message(role="tool", tool_name=name, content=result))
             described = _describe(arguments if isinstance(arguments, Mapping) else str(arguments))
-            trace.append({
+            entry = {
                 "round": round_number,
                 "tool": name,
                 "arguments": described,
                 "ok": status == "ok",
                 "status": status,
                 "result_chars": len(result),
-            })
+            }
+            read = status == "ok" and name == "read_file"
+            if on_incomplete is not None and (
+                result.endswith("\n[Result truncated]") or (read and tools.read_truncated)
+            ):
+                on_incomplete()
+            if read and tools.last_read is not None:
+                # The lines the model actually received, for the gate's coverage report.
+                read_path, span = tools.last_read
+                entry["path"] = read_path
+                entry["lines"] = list(span) if span is not None else None
+            trace.append(entry)
             if control is not None:
                 control.progress(
                     "tool", tool=name if name in TOOL_NAMES else "unknown_tool", outcome=status,

@@ -193,19 +193,34 @@ auto-merge. The model only recommends. `scripts/auto_merge_gate.py` and GitHub
 make the decision, and the review is still published as a comment. All of
 these conditions must hold:
 
-1. Cobra returned `merge_recommendation: "approve"`.
-2. No inline finding is `critical` or `high`, and every finding has a known severity.
+1. Cobra returned `merge_recommendation: "approve"`. If the server dropped any
+   inline finding during validation (an invalid line reference, a duplicate),
+   it changes `approve` to `needs_human_review`, because the dropped finding may
+   have been critical.
+2. No remaining inline finding is `critical` or `high`, and every finding has a known severity.
 3. The change is simple: the PR is not a draft and has no `cobra:no-auto-merge`
    label; it changes at most 10 files and 200 lines; it touches no CI, scripts,
    dependency, lock, environment or agent prompt files; it deletes, renames,
    copies, or changes the mode of no file and has no binary, symlink or
-   submodule changes; and Cobra read every changed file in full.
+   submodule changes; and every changed file is in the snapshot available to
+   Cobra's tools.
 4. Cobra published a mandatory `cobra-policy` PASS for this head and GitHub
    permits the merge under its required checks.
 5. The PR head is still the analyzed commit. The gate compares SHAs, and
    `gh pr merge --match-head-commit` pins the merge to that commit.
 6. Branch protection allows the merge. Cobra never uses `--admin`, so required
    approvals and other rules still apply.
+
+The coverage table records what was available and what the agent received.
+
+| Level | Meaning |
+| --- | --- |
+| Snapshot | The file is available to the agent's tools. |
+| Context | What the model received: the diff and file lines from `read_file` calls in the agent trace. |
+| Review | Whether the change was really analyzed. This cannot be verified, so it is always `not verifiable`. |
+
+The table is informational. It cannot verify whether the model analyzed
+every change. The mandatory policy separately checks review completeness.
 
 The optional gate evaluates local inputs without a token. A separate job
 handles GitHub auto-merge after the mandatory policy has published PASS.

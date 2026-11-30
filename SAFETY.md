@@ -74,3 +74,9 @@ and [branch protection REST API](https://docs.github.com/en/rest/branches/branch
 `COBRA_AUTO_MERGE=true` enables a squash auto-merge request only after the
 existing eligibility gate passes and a mandatory PASS was published for the
 same head. Cobra uses `--match-head-commit` and the ordinary merge path.
+
+When validation drops an invalid or duplicate finding, it makes the mandatory
+review incomplete and downgrades an optional `approve` recommendation to
+`needs_human_review`. The optional gate summary reports snapshot availability
+and file lines returned in the tool trace. Those counts describe context
+coverage. They cannot verify the model's analysis.

@@ -104,6 +104,10 @@ def test_model_chooses_tools_over_several_rounds():
         "src/report.py:3: for item in load_items():"
     )
     assert len(tool_messages(client.chat.call_args_list[2])) == 2
+    # The read_file entry records the lines the model received; others do not.
+    assert "path" not in trace[0] and "lines" not in trace[0]
+    assert trace[1]["path"] == "src/report.py"
+    assert trace[1]["lines"] == [3, 4]
 
 
 def test_several_tools_in_one_round():
@@ -115,12 +119,34 @@ def test_several_tools_in_one_round():
     assert [(t["round"], t["tool"]) for t in trace] == [(1, "list_files"), (1, "get_definition")]
 
 
+def test_each_read_in_one_round_records_its_own_range():
+    client = model(
+        asks(
+            call("read_file", {"path": "src/items.py", "start_line": 1, "end_line": 1}),
+            call("list_files", {}),
+            call("read_file", {"path": "src/report.py", "start_line": 3, "end_line": 4}),
+            call("read_file", {"path": "src/items.py", "start_line": 99}),
+        ),
+        says("done"),
+    )
+
+    _, trace = run_agent_review(client, "m", MESSAGES, tools())
+
+    assert [(t["tool"], t.get("path"), t.get("lines", "absent")) for t in trace] == [
+        ("read_file", "src/items.py", [1, 1]),
+        ("list_files", None, "absent"),
+        ("read_file", "src/report.py", [3, 4]),
+        ("read_file", "src/items.py", None),  # past the end: nothing read in full
+    ]
+
+
 def test_bad_tool_request_is_reported_to_the_model_not_raised():
     client = model(asks(call("read_file", {"path": "../../etc/passwd"})), says("done"))
 
     _, trace = run_agent_review(client, "m", MESSAGES, tools())
 
     assert trace[0]["ok"] is False
+    assert "lines" not in trace[0]
     result = tool_messages(client.chat.call_args_list[1])[0].content
     assert result.startswith("Tool request rejected:")
 

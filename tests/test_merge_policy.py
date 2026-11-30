@@ -151,3 +151,29 @@ def test_runtime_reports_incomplete_review_even_if_it_can_return_a_comment(
 
     assert response["review"] == "Cobra review"
     assert response["policy_review_complete"] is complete
+
+
+def test_truncated_file_read_records_coverage_and_holds_policy():
+    data = candidate()
+    data["snapshot"]["files"]["module.py"] = "answer = 42\n#" + "x" * 5000
+    prepared = prepare_review({
+        "diff": data["diff"], "review_format": "github_review", "policy_review": True,
+        "repository": "example/project", "pr_number": 17, "files": ["module.py"],
+        "snapshot": data["snapshot"], "dependencies": "",
+    }, "example/project")
+    tool_call = Message.ToolCall(function=Message.ToolCall.Function(
+        name="read_file", arguments={"path": "module.py", "start_line": 1, "end_line": 2},
+    ))
+    review = json.dumps({"review": "Cobra review", "inline_findings": [], "merge_recommendation": "approve"})
+    client = Mock()
+    client.chat.side_effect = [
+        ChatResponse(message=Message(role="assistant", tool_calls=[tool_call])),
+        ChatResponse(message=Message(role="assistant", content=review)),
+    ]
+
+    result = run_prepared_review(client, "test-model", prepared)
+    trace = result.pop("agent_trace")
+
+    assert trace[0]["lines"] == [1, 1]
+    assert result["policy_review_complete"] is False
+    assert evaluate(**(data | {"review": result})).verdict is Verdict.NEEDS_HUMAN_REVIEW

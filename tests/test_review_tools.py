@@ -126,8 +126,42 @@ def test_files_with_syntax_errors_are_skipped():
 def test_results_are_capped():
     tools = ReviewTools({"big.md": "match " * 2_000 + "\n"})
     out = tools.run("read_file", {"path": "big.md"})
-    assert len(out) <= MAX_RESULT_CHARS + len("\n[Result truncated]")
-    assert out.endswith("[Result truncated]")
+    assert len(out) <= MAX_RESULT_CHARS
+    assert out.endswith("[line truncated]")
+    # The header must not claim the cut line, and it does not count as read.
+    assert out.startswith("big.md line 1 of 1 is too long; only its beginning is shown:\n")
+    assert "lines 1-1" not in out
+    assert tools.last_read == ("big.md", None)
+
+
+def test_long_line_after_short_ones_is_left_for_the_next_call():
+    tools = ReviewTools({"mixed.py": "short\n" + "y" * 5_000 + "\n"})
+    out = tools.run("read_file", {"path": "mixed.py"})
+
+    assert out == "mixed.py lines 1-1 of 2:\n1: short"
+    assert tools.last_read == ("mixed.py", (1, 1))
+
+
+def test_read_file_returns_whole_lines_and_a_true_range():
+    tools = ReviewTools({"wide.py": "\n".join("x" * 100 for _ in range(150))})
+    out = tools.run("read_file", {"path": "wide.py"})
+
+    assert len(out) <= MAX_RESULT_CHARS
+    assert "[Result truncated]" not in out
+    path, (start, end) = tools.last_read
+    assert (path, start) == ("wide.py", 1)
+    assert 1 < end < 150
+    assert out.startswith(f"wide.py lines 1-{end} of 150:\n")
+    assert out.rstrip().endswith(f"{end}: " + "x" * 100)
+
+
+def test_read_file_records_the_range_read(tools):
+    tools.run("read_file", {"path": "src/pkg/items.py", "start_line": 2, "end_line": 3})
+    assert tools.last_read == ("src/pkg/items.py", (2, 3))
+    tools.run("list_files", {})
+    assert tools.last_read is None
+    tools.run("read_file", {"path": "src/pkg/items.py", "start_line": 99})
+    assert tools.last_read == ("src/pkg/items.py", None)
 
 
 # --- rejected requests ------------------------------------------------------------

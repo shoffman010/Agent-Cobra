@@ -8,7 +8,11 @@ import re
 from collections.abc import Mapping
 
 from .diff_parser import LineReferenceMap
-from .schema import BASE_FINDING_PROPERTIES
+from .schema import (
+    BASE_FINDING_PROPERTIES,
+    DEFAULT_MERGE_RECOMMENDATION,
+    MERGE_RECOMMENDATIONS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +24,8 @@ _STRING_LIMITS = {
 }
 _CATEGORIES = set(BASE_FINDING_PROPERTIES["category"]["enum"])
 _SEVERITIES = set(BASE_FINDING_PROPERTIES["severity"]["enum"])
+_REQUIRED_KEYS = {"review", "inline_findings"}
+_OPTIONAL_KEYS = {"merge_recommendation"}
 
 
 def parse_review(
@@ -36,7 +42,7 @@ def parse_review(
     envelope = parse_review_envelope(content)
     if envelope is None:
         return None
-    review_text, findings = envelope
+    review_text, findings, merge_recommendation = envelope
 
     valid_findings: list[dict] = []
     seen_coordinates: set[tuple[str, int, str]] = set()
@@ -67,11 +73,16 @@ def parse_review(
     return {
         "review": review_text,
         "inline_findings": valid_findings,
+        "merge_recommendation": merge_recommendation,
     }
 
 
-def parse_review_envelope(content: str) -> tuple[str, list] | None:
-    """Decode the review object before validating individual findings and line references."""
+def parse_review_envelope(content: str) -> tuple[str, list, str] | None:
+    """Decode the review object before validating individual findings and line references.
+
+    The merge recommendation is advisory. A missing or unsupported value falls back
+    to human review instead of discarding an otherwise valid review.
+    """
     try:
         review = json.loads(content)
     except (json.JSONDecodeError, RecursionError):
@@ -80,7 +91,8 @@ def parse_review_envelope(content: str) -> tuple[str, list] | None:
     if not isinstance(review, dict):
         return None
 
-    if set(review) != {"review", "inline_findings"}:
+    keys = set(review)
+    if not _REQUIRED_KEYS <= keys or not keys <= _REQUIRED_KEYS | _OPTIONAL_KEYS:
         return None
 
     review_text = review.get("review")
@@ -96,7 +108,14 @@ def parse_review_envelope(content: str) -> tuple[str, list] | None:
     if not isinstance(findings, list) or len(findings) > 20:
         return None
 
-    return review_text, findings
+    merge_recommendation = review.get("merge_recommendation")
+    if (
+        not isinstance(merge_recommendation, str)
+        or merge_recommendation not in MERGE_RECOMMENDATIONS
+    ):
+        merge_recommendation = DEFAULT_MERGE_RECOMMENDATION
+
+    return review_text, findings, merge_recommendation
 
 
 def _normalize_finding(

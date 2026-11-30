@@ -16,6 +16,14 @@ SEVERITIES = [
 
 SIDES = ["LEFT", "RIGHT"]
 
+# Advisory only. Python and GitHub decide whether a PR is merged.
+MERGE_RECOMMENDATIONS = [
+    "approve",
+    "needs_human_review",
+    "request_changes",
+]
+DEFAULT_MERGE_RECOMMENDATION = "needs_human_review"
+
 BASE_FINDING_PROPERTIES = {
     "title": {
         "type": "string",
@@ -74,10 +82,15 @@ REVIEW_SCHEMA = {
             "maxItems": 20,
             "items": finding_schema(),
         },
+        "merge_recommendation": {
+            "type": "string",
+            "enum": MERGE_RECOMMENDATIONS,
+        },
     },
     "required": [
         "review",
         "inline_findings",
+        "merge_recommendation",
     ],
     "additionalProperties": False,
 }

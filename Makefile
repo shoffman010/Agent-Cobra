@@ -1,4 +1,4 @@
-.PHONY: init serve serve-monitor monitor kill resume audit replay trace tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
+.PHONY: init serve serve-monitor monitor kill resume audit replay trace tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review injection-eval clean
 
 BASE ?= HEAD~1
 HEAD ?= HEAD
@@ -87,6 +87,10 @@ test:
 
 test-review:
 	@COBRA_LIVE_REVIEW=1 $(COBRA_PYTHON) -m pytest -q -s tests/test_review.py::test_live_review
+
+# Empirical: run the prompt-injection trap pack against OLLAMA_MODEL. WRITE=1 saves LIVE_RESULTS.md.
+injection-eval:
+	@$(COBRA_SOURCE) $(COBRA_PYTHON) -m scripts.injection_eval $(if $(WRITE),--write)
 
 clean:
 	@$(RM) -r __pycache__

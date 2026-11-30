@@ -14,13 +14,15 @@ from agent_cobra.review.jobs import JobControl, JobStopped, ReviewFailure, Revie
 from agent_cobra.review.request import PreparedReview
 from agent_cobra.review.runner import run_prepared_review
 from agent_cobra.review.tools import ReviewTools
+from agent_cobra.review.trust import evidence_message
 
 FILES = {
     "src/items.py": "def load_items():\n    return None\n",
     "src/report.py": "from .items import load_items\n\nfor item in load_items():\n    print(item)\n",
 }
 DIFF = "diff --git a/src/items.py b/src/items.py\n@@ -2 +2 @@\n-    return []\n+    return None\n"
-MESSAGES = [{"role": "system", "content": "Review."}, {"role": "user", "content": DIFF}]
+MESSAGES = [{"role": "system", "content": "Review."},
+            {"role": "user", "content": evidence_message("pull_request", DIFF)}]
 
 
 def call(name, arguments):

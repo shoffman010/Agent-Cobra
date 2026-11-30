@@ -109,6 +109,12 @@ branch, then open a PR from `demo/caller-regression`. The generated
 **Sandbox tests** workflow runs the report tests on a GitHub-hosted runner
 with read-only permissions. Cobra can independently review the same PR.
 
+### Watch the tool loop locally
+
+Run `make agent-demo BASE=main HEAD=your-demo-branch` to show each tool step
+for two local commits. This standalone demo calls Ollama directly. Use it
+while the Cobra host is idle to keep inference to one request at a time.
+
 ### Background PR reviews
 
 The workflow and `make review-local` submit to `POST /review/jobs`, then poll

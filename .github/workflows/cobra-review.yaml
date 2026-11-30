@@ -60,7 +60,7 @@ jobs:
           python3 -I scripts/extract_dependencies.py "$BASE_SHA" "$HEAD_SHA" \
             > "$RUNNER_TEMP/dependencies.md"
           # The PR's text files, so the review agent's read-only tools can look things up.
-          python3 -I scripts/build_snapshot.py "$HEAD_SHA" \
+          python3 -I scripts/build_snapshot.py "$HEAD_SHA" --base "$BASE_SHA" \
             > "$RUNNER_TEMP/snapshot.json"
 
       - name: Report review input sizes
@@ -74,6 +74,8 @@ jobs:
             printf 'Agent snapshot: %s files, %s bytes\n\n' \
               "$(jq '.files | length' "$RUNNER_TEMP/snapshot.json")" \
               "$(wc -c < "$RUNNER_TEMP/snapshot.json" | tr -d '[:space:]')"
+            printf 'Snapshot omissions due to limits: %s files\n\n' \
+              "$(jq '.omitted // 0' "$RUNNER_TEMP/snapshot.json")"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Request Cobra review
@@ -108,7 +110,7 @@ jobs:
 
           # Keep the agent's tool log for the summary; the review publisher expects only
           # "review" and "inline_findings".
-          jq '.agent_trace // []' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/agent-trace.json"
+          jq '.agent_trace' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/agent-trace.json"
           jq 'del(.agent_trace)' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/cobra-review.json"
           mv "$RUNNER_TEMP/cobra-review.json" "$RUNNER_TEMP/cobra-response.json"
 
@@ -135,13 +137,15 @@ jobs:
           set -euo pipefail
           {
             echo "## Agent tool calls"
-            if [ "$(jq 'length' "$RUNNER_TEMP/agent-trace.json")" -eq 0 ]; then
+            if [ "$(jq -r 'type' "$RUNNER_TEMP/agent-trace.json")" = null ]; then
+              echo "Cobra returned a review without a tool trace."
+            elif [ "$(jq 'length' "$RUNNER_TEMP/agent-trace.json")" -eq 0 ]; then
               echo "The agent answered without calling a tool."
             else
-              echo "| Round | Tool | Arguments | OK | Result size |"
+              echo "| Round | Tool | Arguments | Status | Result size |"
               echo "| --- | --- | --- | --- | --- |"
               # Arguments come from the model; escape pipes and backticks for the table.
-              jq -r '.[] | "| \(.round) | `\(.tool)` | \(.arguments | gsub("[|`]"; " ")) | \(if .ok then "✅" else "❌" end) | \(.result_chars) chars |"' \
+              jq -r '.[] | "| \(.round) | `\(.tool)` | \(.arguments | gsub("[|`]"; " ")) | \(.status // (if .ok then "ok" else "rejected" end)) | \(.result_chars) chars |"' \
                 "$RUNNER_TEMP/agent-trace.json"
             fi
             echo

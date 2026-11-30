@@ -148,7 +148,9 @@ def test_bad_tool_request_is_reported_to_the_model_not_raised():
     assert trace[0]["ok"] is False
     assert "lines" not in trace[0]
     result = tool_messages(client.chat.call_args_list[1])[0].content
-    assert result.startswith("Tool request rejected:")
+    assert json.loads(result)["error"] == "path_denied"
+    assert trace[0]["security_code"] == "path_denied"
+    assert trace[0]["arguments"] == "{}"
 
 
 def test_round_limit_forces_a_final_answer_without_tools():
@@ -562,7 +564,7 @@ def test_steps_are_reported_one_after_another():
         'round 1: find_callers {"symbol": "load_items"} -> ok, 42 chars',
         "round 2: asking the model",
         "round 2: model requested 1 tool call(s)",
-        'round 2: read_file {"path": "../x"} -> rejected, 82 chars',
+        "round 2: read_file {} -> rejected (path_denied), 83 chars",
         "round 3: asking the model",
         "round 3: model answered after 2 tool calls, 0.0 s",
     ]
@@ -714,3 +716,87 @@ def test_agent_cancellation_blocks_tool_returned_by_inflight_model(monkeypatch):
     lookup.assert_not_called()
     client.chat.assert_called_once()
     print("  Model calls: 1 | Tool calls executed: 0")
+
+
+def test_repeated_denials_do_not_dispatch_or_echo_model_arguments(monkeypatch):
+    snapshot = tools()
+    dispatch = Mock(wraps=snapshot.run)
+    monkeypatch.setattr(snapshot, "run", dispatch)
+    attempted = "private-untrusted-marker"
+    client = model(
+        asks(call("run_shell", {"command": attempted})),
+        asks(call("run_shell", {"command": attempted}), call("list_files", {})),
+        says("Done."),
+    )
+    control = JobControl(monotonic() + 60)
+    progress = []
+    control.on_progress = progress.append
+
+    _, trace = run_agent_review(client, "m", MESSAGES, snapshot, control=control)
+
+    dispatch.assert_called_once_with("list_files", {})
+    assert [event["status"] for event in trace] == ["rejected", "rejected", "ok"]
+    assert [event.get("security_code") for event in trace] == ["unknown_tool", "unknown_tool", None]
+    assert attempted not in repr(trace) and attempted not in repr(progress)
+    assert attempted not in repr(client.chat.call_args.kwargs["messages"])
+    assert any(event.get("outcome") == "rejected (unknown_tool)" for event in progress)
+
+
+def test_budget_discards_excess_context_and_enters_final_turn():
+    snapshot = ReviewTools({"large.py": "def f():\n" + "    value = 1\n" * 400})
+    client = model(
+        asks(call("get_definition", {"symbol": "f"}), call("list_files", {})),
+        says("The tool budget ran out."),
+    )
+    incomplete = Mock()
+
+    answer, trace = run_agent_review(
+        client, "m", MESSAGES, snapshot, limits=AgentLimits(max_tool_context_chars=50),
+        on_incomplete=incomplete,
+    )
+
+    assert answer.content == "The tool budget ran out."
+    assert sum(entry["result_chars"] for entry in trace) <= 50
+    assert trace[0]["security_code"] == "context_budget"
+    assert trace[0]["status"] == "skipped"
+    assert "tools" not in client.chat.call_args.kwargs
+    incomplete.assert_called()
+
+
+def test_snapshot_builder_excludes_sensitive_blobs_and_never_follows_symlinks(tmp_path):
+    git = _repo(tmp_path, {
+        "safe.py": "print('safe')\n",
+        ".env": "PRIVATE=placeholder\n",
+        ".env.example": "PUBLIC=placeholder\n",
+        ".ssh/config": "placeholder\n",
+        "credentials.json": '{"private":"placeholder"}\n',
+        "signing.pem": "placeholder\n",
+        "encoded%2Fname.py": "placeholder\n",
+    })
+    (tmp_path / "linked.py").symlink_to(".env")
+    git("add", "linked.py")
+    git("commit", "-qm", "Add a symlink")
+    (tmp_path / "safe.py").write_text("print('replacement')\n")
+    git("commit", "-qam", "Make a different commit")
+    sha = subprocess.check_output(
+        ["git", "-C", str(tmp_path), "rev-parse", "HEAD~1"], text=True,
+    ).strip()
+    git("update-ref", f"refs/replace/{sha}", "HEAD")
+
+    assert _snapshot(tmp_path, sha) == {
+        "files": {".env.example": "PUBLIC=placeholder\n", "safe.py": "print('safe')\n"},
+        "omitted": 0,
+    }
+
+
+def test_valid_search_works_without_putting_search_text_in_trace():
+    search = "load_items"
+    client = model(asks(call("grep", {"text": search})), says("Done."))
+    reported = []
+
+    _, trace = run_agent_review(client, "m", MESSAGES, tools(), on_step=reported.append)
+
+    assert trace[0]["status"] == "ok"
+    assert json.loads(trace[0]["arguments"]) == {"text": "[redacted]"}
+    assert search not in " ".join(reported)
+    assert search in tool_messages(client.chat.call_args)[0].content

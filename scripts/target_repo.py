@@ -18,6 +18,7 @@ CI_FILES = (
     ".github/workflows/cobra-review.yaml",
     "scripts/extract_dependencies.py",
     "scripts/build_snapshot.py",
+    "src/agent_cobra/snapshot_paths.py",
     "scripts/prepare_github_review.py",
     "scripts/auto_merge_gate.py",
     "scripts/merge_policy.py",

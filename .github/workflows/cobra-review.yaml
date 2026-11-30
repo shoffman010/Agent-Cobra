@@ -250,8 +250,8 @@ jobs:
             else
               echo "| Round | Tool | Arguments | Status | Result size |"
               echo "| --- | --- | --- | --- | --- |"
-              # Arguments come from the model; escape pipes and backticks for the table.
-              jq -r '.[] | "| \(.round) | `\(.tool)` | \(.arguments | gsub("[|`]"; " ")) | \(.status // (if .ok then "ok" else "rejected" end)) | \(.result_chars) chars |"' \
+              # Keep the existing table and surface bounded policy codes beside the status.
+              jq -r '.[] | "| \(.round) | `\(.tool)` | \(.arguments | gsub("[|`]"; " ")) | \(.status // (if .ok then "ok" else "rejected" end))\(if .security_code then " (\(.security_code))" else "" end) | \(.result_chars) chars |"' \
                 "$RUNNER_TEMP/agent-trace.json"
             fi
             echo

@@ -130,30 +130,36 @@ def run_review(
     if len(answer.tool_calls) > 3:
         raise ValueError("Review requested more than three tool calls")
 
-    history: list[Message | dict[str, str]] = [*messages, answer]
+    calls: list[Message.ToolCall] = []
+    observations: list[Message] = []
     for call in answer.tool_calls:
         if control is not None:
             control.check()
-        name = call.function.name
+        name = "find_callers" if call.function.name == "find_callers" else "unknown_tool"
         arguments = call.function.arguments
-        symbol = arguments.get("symbol")
+        symbol = arguments.get("symbol") if isinstance(arguments, dict) else None
 
         if (
             name != "find_callers"
+            or not isinstance(arguments, dict)
             or arguments.keys() != {"symbol"}
             or not isinstance(symbol, str)
             or len(symbol) > 128
             or not symbol.isidentifier()
         ):
-            result = "Tool request rejected. No caller evidence was retrieved."
+            code = "unknown_tool" if name != "find_callers" else "invalid_arguments"
+            result = f'{{"error":"{code}","message":"Tool request rejected."}}'
+            arguments = {}
         else:
             result = find_callers(symbol) or f"No caller context available for {symbol}."
             if len(result) > 4_000:
-                result = result[:4_000] + "\n[Caller context truncated]"
+                marker = "\n[Caller context truncated]"
+                result = result[:4_000 - len(marker)] + marker
 
-        history.append(Message(role="tool", tool_name=name, content=result))
+        calls.append(Message.ToolCall(function=Message.ToolCall.Function(name=name, arguments=arguments)))
+        observations.append(Message(role="tool", tool_name=name, content=result))
 
-    final = call_model(history)
+    final = call_model([*messages, answer.model_copy(update={"tool_calls": calls}), *observations])
     if final.tool_calls:
         raise ValueError("Review requested a tool after the tool round ended")
 

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from httpx import HTTPError
 from ollama import Client, Message, ResponseError
 
+from ..review_integrity import integrity
 from .agent import run_agent_review
 from .audit import (
     NO_AUDIT,
@@ -20,7 +21,7 @@ from .audit import (
 from .jobs import JobControl, JobStopped, ReviewFailure
 from .request import PreparedReview
 from .schema import REVIEW_SCHEMA
-from .validation import parse_review
+from .validation import InvalidReview, validate_review
 
 LOGGER = logging.getLogger(__name__)
 
@@ -65,7 +66,7 @@ def run_prepared_review(
         audit.record("review_cancelled", reason="kill switch or deadline")
         raise
     except ReviewFailure as error:
-        audit.record("review_failed", error=str(error))
+        audit.record("review_failed", error=str(error), review_integrity=error.integrity)
         raise
     except Exception as error:
         audit.record("review_failed", error=f"unexpected {type(error).__name__}")
@@ -115,11 +116,22 @@ def _run_prepared_review(
 ) -> dict:
     schema = REVIEW_SCHEMA if review.structured else None
     trace = None
-    review_complete = review.tools is not None and review.dependencies_complete
-
-    def mark_incomplete() -> None:
-        nonlocal review_complete
-        review_complete = False
+    reasons: list[str] = []
+    if review.tools is None:
+        reasons.append("missing_snapshot")
+    elif not review.snapshot_count_known or review.tools.omitted:
+        reasons.append("snapshot_coverage_incomplete")
+    if not review.dependencies_complete:
+        reasons.append("dependency_context_incomplete")
+    if review.structured:
+        referenced_paths = {path for path, _ in review.line_references}
+        if not referenced_paths or referenced_paths != review.changed_files:
+            reasons.append("diff_coverage_incomplete")
+        if review.tools is not None and any(
+            path not in review.tools.files
+            for (path, _), (_, side) in review.line_references.items() if side == "RIGHT"
+        ):
+            reasons.append("changed_file_missing_from_snapshot")
 
     report = on_step if on_step is not None else LOGGER.info
     try:
@@ -129,37 +141,44 @@ def _run_prepared_review(
             report("No snapshot in request: single model call, no agent")
             answer = run_review(
                 client, model, review.messages, output_schema=schema, control=control,
-                audit=audit,
+                audit=audit, on_integrity_issue=reasons.append,
             )
         else:
             answer, trace = run_agent_review(
                 client, model, review.messages, review.tools,
                 output_schema=schema, control=control, on_step=report, audit=audit,
-                on_incomplete=mark_incomplete if review.policy_review else None,
+                on_integrity_issue=reasons.append,
             )
-    except (ConnectionError, HTTPError, ResponseError, ValueError) as error:
+    except InvalidReview:
+        raise ReviewFailure(
+            "Ollama returned invalid review JSON", "unexpected_model_tool_calls", *reasons, state="invalid",
+        ) from None
+    except (OSError, HTTPError, ResponseError, ValueError) as error:
         audit.record("model_error", error=type(error).__name__)
-        raise ReviewFailure("Ollama request failed") from None
+        raise ReviewFailure("Ollama request failed", "backend_or_model_failure") from None
 
-    reply = reply_text(answer)
     if review.structured:
-        response = parse_review(
-            reply, review.changed_files, review.line_references,
-            report_completeness=review.policy_review,
-        )
-        if response is None:
-            raise ReviewFailure("Ollama returned invalid review JSON")
-        if review.policy_review:
-            response["policy_review_complete"] = (
-                response["policy_review_complete"] and review_complete
-                and trace is not None and all(event["status"] in {"ok", "repeated"} for event in trace)
+        try:
+            response = validate_review(answer.content or "", review.changed_files, review.line_references)
+        except InvalidReview as error:
+            message = (
+                "Ollama returned an empty response" if str(error) == "empty_model_output"
+                else "Ollama returned invalid review JSON"
             )
+            raise ReviewFailure(message, str(error), *reasons, state="invalid") from None
+        reasons.extend(response["review_integrity"]["reasons"])
+        if reasons and response["merge_recommendation"] == "approve":
+            response["merge_recommendation"] = "needs_human_review"
+        if review.policy_review:
+            response["review_integrity"] = integrity("degraded" if reasons else "complete", *reasons)
+            response["policy_review_complete"] = not reasons
+        else:
+            # Keep the response shape for clients that did not request policy review.
+            response.pop("review_integrity")
         if not review.report_change_risk:
-            # The risk is already applied to merge_recommendation; older clients
-            # reject unknown keys, so send the field only when asked for it.
             response.pop("change_risk")
     else:
-        response = {"review": reply}
+        response = {"review": reply_text(answer)}
 
     if trace is not None:
         response["agent_trace"] = trace
@@ -175,6 +194,7 @@ def run_review(
     output_schema: dict | None = None,
     control: JobControl | None = None,
     audit: AuditLog = NO_AUDIT,
+    on_integrity_issue: Callable[[str], None] | None = None,
 ) -> Message:
     options = {"num_ctx": 32_768}
     if output_schema is not None:
@@ -191,6 +211,14 @@ def run_review(
             model=model, messages=history, options=options, format=output_schema, **kwargs
         )
         reply = response.message
+        if on_integrity_issue is not None:
+            reason = getattr(response, "done_reason", None)
+            if reason == "length":
+                on_integrity_issue("model_output_truncated")
+            elif reason != "stop" or getattr(response, "done", None) is False:
+                on_integrity_issue("model_completion_unconfirmed")
+            if reply.tool_calls:
+                on_integrity_issue("unexpected_model_tool_calls")
         audit.record(
             "model_response", round="single", content=clip(reply.content),
             thinking=clip(getattr(reply, "thinking", None)),

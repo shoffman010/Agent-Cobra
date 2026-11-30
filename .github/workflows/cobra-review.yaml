@@ -200,20 +200,11 @@ jobs:
               snapshot: $snapshot[0],
               report_change_risk: true
             }' |
-          python3 -I scripts/request_review.py --hold-oversized-diff > "$RUNNER_TEMP/cobra-response.json"
+          python3 -I scripts/request_review.py --github-review > "$RUNNER_TEMP/cobra-response.json"
 
-          # Preserve the existing trace summary and keep policy attestation separate
-          # from the review publisher's existing response contract.
+          # Keep the existing trace format and give both decision paths the same attested review.
           jq '.agent_trace' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/agent-trace.json"
           jq 'del(.agent_trace)' "$RUNNER_TEMP/cobra-response.json" > "$RUNNER_TEMP/policy-review.json"
-          jq 'del(.policy_review_complete)' "$RUNNER_TEMP/policy-review.json" > "$RUNNER_TEMP/cobra-response.json"
-
-          # Check the backend response before passing it to the preparation script.
-          jq -e '
-            (.review | type == "string" and length > 0 and length <= 5000) and
-            (.inline_findings | type == "array" and length <= 20) and
-            ((keys - ["review", "inline_findings", "merge_recommendation", "change_risk"]) | length == 0)
-          ' "$RUNNER_TEMP/cobra-response.json" > /dev/null
 
       - name: Evaluate mandatory merge policy
         id: policy
@@ -232,7 +223,7 @@ jobs:
           set -euo pipefail
 
           python3 scripts/prepare_github_review.py \
-            --cobra-response "$RUNNER_TEMP/cobra-response.json" \
+            --cobra-response "$RUNNER_TEMP/policy-review.json" \
             --pr-metadata "$RUNNER_TEMP/pr.json" \
             --diff "$RUNNER_TEMP/pr.diff" \
             --output "$RUNNER_TEMP/github-review.json"
@@ -267,9 +258,14 @@ jobs:
           set -euo pipefail
 
           ANALYZED_HEAD_SHA="$(jq -r '.headRefOid' "$RUNNER_TEMP/pr.json")"
-          CURRENT_HEAD_SHA="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq '.headRefOid')"
+          ANALYZED_BASE_SHA="$(jq -r '.baseRefOid' "$RUNNER_TEMP/pr.json")"
+          CURRENT="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid,baseRefOid,state)"
+          CURRENT_HEAD_SHA="$(jq -r '.headRefOid' <<< "$CURRENT")"
+          CURRENT_BASE_SHA="$(jq -r '.baseRefOid' <<< "$CURRENT")"
+          CURRENT_STATE="$(jq -r '.state' <<< "$CURRENT")"
 
-          if [[ "$CURRENT_HEAD_SHA" != "$ANALYZED_HEAD_SHA" ]]; then
+          if [[ "$CURRENT_HEAD_SHA" != "$ANALYZED_HEAD_SHA" ||
+                "$CURRENT_BASE_SHA" != "$ANALYZED_BASE_SHA" || "$CURRENT_STATE" != OPEN ]]; then
             echo "::error::The PR changed while Cobra was reviewing it. No review was published."
             exit 1
           fi
@@ -304,7 +300,7 @@ jobs:
 
           CURRENT_HEAD_SHA="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq '.headRefOid')"
           env -u GH_TOKEN python3 -I scripts/auto_merge_gate.py \
-            --cobra-response "$RUNNER_TEMP/cobra-response.json" \
+            --cobra-response "$RUNNER_TEMP/policy-review.json" \
             --pr-metadata "$RUNNER_TEMP/pr.json" \
             --diff "$RUNNER_TEMP/pr.diff" \
             --snapshot "$RUNNER_TEMP/snapshot.json" \
@@ -326,6 +322,7 @@ jobs:
     outputs:
       verdict: ${{ steps.publish.outputs.verdict }}
       head: ${{ steps.publish.outputs.head }}
+      base: ${{ steps.publish.outputs.base }}
     env:
       PR: ${{ github.event.pull_request.number || inputs.pr }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -383,7 +380,7 @@ jobs:
           gh api --method POST "/repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
             -f context=cobra-policy -f state="$STATE" -f description="$POLICY_VERDICT" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
-          printf 'verdict=%s\nhead=%s\n' "$POLICY_VERDICT" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          printf 'verdict=%s\nhead=%s\nbase=%s\n' "$POLICY_VERDICT" "$HEAD_SHA" "$BASE_SHA" >> "$GITHUB_OUTPUT"
 
   merge-gate:
     needs: [review, policy-publish]
@@ -402,6 +399,8 @@ jobs:
       POLICY_RESULT: ${{ needs.policy-publish.result }}
       POLICY_VERDICT: ${{ needs.policy-publish.outputs.verdict }}
       POLICY_HEAD: ${{ needs.policy-publish.outputs.head }}
+      POLICY_BASE: ${{ needs.policy-publish.outputs.base }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       ELIGIBLE: ${{ needs.review.outputs.eligible }}
       HEAD_SHA: ${{ needs.review.outputs.head_sha }}
     steps:
@@ -413,8 +412,12 @@ jobs:
           set -euo pipefail
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
 
-          STATE="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid,autoMergeRequest)"
+          STATE="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
+            --json headRefOid,baseRefOid,baseRefName,isCrossRepository,state,isDraft,autoMergeRequest)"
           CURRENT_HEAD_SHA="$(jq -r '.headRefOid' <<< "$STATE")"
+          CURRENT_BASE_SHA="$(jq -r '.baseRefOid' <<< "$STATE")"
+          PR_ELIGIBLE="$(jq -r --arg branch "$DEFAULT_BRANCH" \
+            '.state == "OPEN" and .isDraft == false and .isCrossRepository == false and .baseRefName == $branch' <<< "$STATE")"
           AUTO_MERGE_ENABLED="$(jq -r '.autoMergeRequest != null' <<< "$STATE")"
 
           REASON=""
@@ -426,8 +429,10 @@ jobs:
             REASON="The auto-merge gate did not pass."
           elif [[ ! "$HEAD_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
             REASON="The analyzed head SHA is invalid."
-          elif [[ "$CURRENT_HEAD_SHA" != "$HEAD_SHA" ]]; then
-            REASON="The PR changed after Cobra analyzed it."
+          elif [[ ! "$POLICY_BASE" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ||
+                  "$CURRENT_BASE_SHA" != "$POLICY_BASE" || "$CURRENT_HEAD_SHA" != "$HEAD_SHA" ||
+                  "$PR_ELIGIBLE" != true ]]; then
+            REASON="The PR head, base, or eligibility changed after Cobra analyzed it."
           fi
 
           if [[ -z "$REASON" ]]; then

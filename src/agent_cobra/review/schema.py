@@ -36,6 +36,7 @@ DEFAULT_CHANGE_RISK = "high"
 BASE_FINDING_PROPERTIES = {
     "title": {
         "type": "string",
+        "minLength": 1,
         "maxLength": 120,
     },
     "category": {
@@ -53,6 +54,7 @@ BASE_FINDING_PROPERTIES = {
     },
     "message": {
         "type": "string",
+        "minLength": 1,
         "maxLength": 2000,
     },
     "suggestion": {
@@ -65,7 +67,7 @@ BASE_FINDING_PROPERTIES = {
 def finding_schema() -> dict:
     """Build the JSON Schema for an inline finding."""
     properties = dict(BASE_FINDING_PROPERTIES)
-    properties["path"] = {"type": "string", "maxLength": 1000}
+    properties["path"] = {"type": "string", "minLength": 1, "maxLength": 1000}
     properties["line_ref"] = {
         "type": "string",
         "pattern": r"^[LR][1-9][0-9]*$",
@@ -84,6 +86,7 @@ REVIEW_SCHEMA = {
     "properties": {
         "review": {
             "type": "string",
+            "minLength": 1,
             "maxLength": 5000,
         },
         "inline_findings": {

@@ -50,7 +50,7 @@ an administrator makes it required.
 
 | Verdict | GitHub status | Meaning |
 | --- | --- | --- |
-| PASS | success | The configured checks completed on the captured head and base. |
+| PASS | success | The captured head and base passed the configured checks with a complete review and a consistent low-risk approval recommendation. |
 | BLOCK | failure | A deterministic check verified a blocking defect or policy violation. |
 | NEEDS_HUMAN_REVIEW | error | Evidence was incomplete, invalid or stale, or a serious model finding needs verification. |
 
@@ -59,6 +59,36 @@ review, a valid verdict and matching captured, analyzed and current head and
 base SHAs. A missing output, stale head or timeout cannot generate a new
 success. If final publication fails, a successfully written pending status
 remains pending.
+
+### Review integrity and publication
+
+The host adds `review_integrity` to structured policy reviews. It contains a
+`state` and a list of stable reason codes. A queued execution can succeed and
+still return a review that requires human inspection.
+
+| State | Meaning |
+| --- | --- |
+| `complete` | The host validated the review and had the required inputs and a confirmed model stop. This state alone grants no merge authorization. |
+| `degraded` | Usable review text or findings remain, but coverage, execution, schema fields, or recommendations were incomplete or inconsistent. |
+| `invalid` | The structured model output or backend response was unusable, such as empty or malformed JSON, a duplicate key, or a non-finite number. |
+| `failed` | The backend or model did not complete the review, for example during transport failure, cancellation, or timeout. |
+
+Model fields cannot supply this attestation. Duplicate keys, non-finite numbers
+and unexpected top-level fields invalidate the response. Individual findings
+with unsupported fields, severities, confidence, file paths or line references
+are discarded. Other valid findings are retained. If multiple findings target
+the same coordinate, the host keeps the most severe and degrades the review.
+A recovered or truncated model turn, omitted dependency or snapshot context,
+and rejected, skipped or truncated tool work all withhold authorization.
+
+GitHub review publication uses a `COMMENT` tied to the captured head.
+Degraded or unverifiable results are labeled for human review. The publisher
+validates coordinates again against the captured diff. Any finding it would
+discard also prevents a mandatory PASS and auto-merge. Both decisions require
+explicit complete integrity with no reasons and a true completion flag.
+Missing integrity on an older host cannot authorize merging. Invalid or
+failed jobs are represented as human-review holds by the Actions client.
+An oversized diff is held before contacting the host.
 
 ### Evidence and limits
 
@@ -71,7 +101,8 @@ remains pending.
 - Model confidence and severity cannot prove a violation. Unverified high
   or critical findings require human review. Low-severity suggestions alone
   do not block. Missing coverage, malformed or discarded findings and
-  recognized review and context limits prevent a pass. PASS covers the
+  recognized review and context limits prevent a pass. Diff paths and added
+  and removed line counts must match the PR metadata. PASS covers the
   implemented checks. Keep Gitleaks, tests and human approvals.
 - This workflow supports same-repository PRs targeting the default branch.
   Forks and merge queues have no supported publishing path. Binary, mode-only
@@ -111,7 +142,9 @@ and [branch protection REST API](https://docs.github.com/en/rest/branches/branch
 
 `COBRA_AUTO_MERGE=true` enables a squash auto-merge request only after the
 existing eligibility gate passes and a mandatory PASS was published for the
-same head. Cobra uses `--match-head-commit` and the ordinary merge path.
+same head. Cobra rechecks the head, base and PR eligibility before requesting
+auto-merge. `--match-head-commit` pins the head. Strict up-to-date branch
+protection is required to cover base changes after the request is queued.
 
 When validation drops an invalid or duplicate finding, it makes the mandatory
 review incomplete and downgrades an optional `approve` recommendation to
@@ -119,8 +152,9 @@ review incomplete and downgrades an optional `approve` recommendation to
 and file lines returned in the tool trace. Those counts describe context
 coverage. They cannot verify the model's analysis.
 
-The model's `change_risk` rating applies to optional auto-merge. Missing or
-unknown risk is treated as high. An approval recommendation with any risk
-above low is downgraded to `needs_human_review`. The field is returned only
-when the caller sets `report_change_risk: true`, so existing publishers can
-continue to use the original response shape.
+Missing or unsupported recommendations and risk ratings prevent authorization.
+A recommendation of `approve` conflicts with any high or critical finding
+or a risk above low. Such conflicts cannot produce a PASS or auto-merge
+request. The legacy review response shape is retained for clients that omit
+`policy_review: true`. Request `report_change_risk: true` as well when
+evaluating merge authorization.

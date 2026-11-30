@@ -16,7 +16,6 @@ from scripts.prepare_github_review import (  # noqa: E402
     prepare_from_files,
 )
 
-
 NEW_FILE_DIFF = """diff --git a/hello.py b/hello.py
 new file mode 100644
 index 0000000..1234567
@@ -124,7 +123,8 @@ class BuildGitHubReviewPayloadTests(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertEqual(payload["commit_id"], valid_pr_data()["headRefOid"])
         self.assertEqual(payload["event"], "COMMENT")
-        self.assertEqual(payload["body"], cobra["review"])
+        self.assertTrue(payload["body"].endswith(cobra["review"]))
+        self.assertIn("Review integrity: unverified", payload["body"])
         self.assertEqual(len(payload["comments"]), 1)
         self.assertEqual(payload["comments"][0]["path"], "hello.py")
         self.assertEqual(payload["comments"][0]["line"], 5)
@@ -186,7 +186,8 @@ class BuildGitHubReviewPayloadTests(unittest.TestCase):
 
         payload, warnings = build_github_review_payload(cobra, valid_pr_data(), NEW_FILE_DIFF)
 
-        self.assertEqual(payload["body"], "Review text")
+        self.assertTrue(payload["body"].endswith("Review text"))
+        self.assertIn("publication_discarded_findings", payload["body"])
         self.assertEqual(payload["comments"], [])
         self.assertIn("confidence", warnings[0])
 
@@ -278,7 +279,7 @@ class BuildGitHubReviewPayloadTests(unittest.TestCase):
             output = json.loads(output_path.read_text(encoding="utf-8"))
 
             self.assertEqual(warnings, [])
-            self.assertEqual(output["body"], "Review text")
+            self.assertTrue(output["body"].endswith("Review text"))
             self.assertEqual(len(output["comments"]), 1)
 
 

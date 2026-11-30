@@ -4,12 +4,12 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..review_limits import MAX_REVIEW_DIFF_CHARS
 from .diff_parser import LineReferenceMap, annotate_diff
 from .tools import ReviewTools, parse_snapshot, snapshot_omitted
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "code_review.md"
 REVIEW_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8")
-from ..review_limits import MAX_REVIEW_DIFF_CHARS as MAX_REVIEW_DIFF_CHARS
 
 MAX_DEPENDENCIES_CHARS = 40_000
 
@@ -32,6 +32,7 @@ class PreparedReview:
     line_references: LineReferenceMap = field(default_factory=dict)
     policy_review: bool = False
     dependencies_complete: bool = True
+    snapshot_count_known: bool = False
     # Return "change_risk" in the response. Opt-in: publishers installed before the
     # field existed reject unknown response keys.
     report_change_risk: bool = False
@@ -71,6 +72,9 @@ def prepare_review(payload: object, allowed_repo: str) -> PreparedReview:
             messages, changed_files, line_references = structured_review_prompt(
                 payload, diff, dependencies,
             )
+            policy_review = payload.get("policy_review", False)
+            if type(policy_review) is not bool:
+                raise ValueError("Invalid policy_review flag")
             report_change_risk = payload.get("report_change_risk", False)
             if type(report_change_risk) is not bool:
                 raise ValueError("Invalid report_change_risk flag")
@@ -78,7 +82,8 @@ def prepare_review(payload: object, allowed_repo: str) -> PreparedReview:
                 messages, tools=tools, structured=True, pr_number=payload["pr_number"],
                 changed_files=changed_files,
                 line_references=line_references,
-                policy_review=payload.get("policy_review") is True,
+                policy_review=policy_review,
+                snapshot_count_known=tools is not None and "omitted" in payload["snapshot"],
                 dependencies_complete=dependencies_complete,
                 report_change_risk=report_change_risk,
             )
@@ -144,6 +149,9 @@ def structured_review_prompt(
         )
     ):
         raise ValueError("Invalid changed files list")
+
+    if len(set(files)) != len(files):
+        raise ValueError("Duplicate changed file")
 
     # Add deterministic references to diff lines. The LLM copies these labels
     # instead of calculating absolute line numbers itself.

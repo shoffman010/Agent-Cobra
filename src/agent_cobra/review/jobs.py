@@ -12,6 +12,8 @@ from threading import Event, Lock
 from time import monotonic
 from uuid import uuid4
 
+from ..review_integrity import integrity
+
 MAX_ACTIVE = 2
 MAX_STORED = 32
 JOB_TTL = 15 * 60
@@ -22,6 +24,10 @@ LOGGER = logging.getLogger(__name__)
 
 class ReviewFailure(Exception):
     """A review error whose message is safe to return to the caller."""
+
+    def __init__(self, message: str, *reasons: str, state: str = "failed") -> None:
+        super().__init__(message)
+        self.integrity = integrity(state, *(reasons or ("review_failed",)))
 
 
 class JobStopped(Exception):
@@ -63,6 +69,7 @@ class ReviewJob:
     finished_at: float | None = None
     result: dict | None = None
     error: str | None = None
+    integrity: dict | None = None
 
 
 class ReviewJobs:
@@ -116,6 +123,7 @@ class ReviewJobs:
                 response["result"] = job.result
             if job.error is not None:
                 response["error"] = job.error
+                response["review_integrity"] = job.integrity
             return response
 
     def monitor_snapshot(self) -> dict:
@@ -177,14 +185,18 @@ class ReviewJobs:
                 return
             self._transition(job_id, job, "running")
 
+        failure_integrity = None
         try:
             job.control.check()
             result = review(job.control)
+            if not isinstance(result, dict) or not result:
+                raise ReviewFailure("Unexpected review failure", "invalid_worker_result")
             error = None
         except JobStopped:
             result, error = None, None
         except ReviewFailure as exc:
             result, error = None, str(exc)
+            failure_integrity = exc.integrity
         except Exception:
             result, error = None, "Unexpected review failure"
 
@@ -201,6 +213,7 @@ class ReviewJobs:
                 state = "succeeded"
             else:
                 job.error = error or "Unexpected review failure"
+                job.integrity = failure_integrity or integrity("failed", "unexpected_review_failure")
                 state = "failed"
             self._transition(job_id, job, state)
 

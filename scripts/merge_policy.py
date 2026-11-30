@@ -1,7 +1,6 @@
 """Evaluate mandatory merge policy and map its verdict to a GitHub commit status."""
 
 import argparse
-import json
 import os
 import warnings
 from dataclasses import dataclass
@@ -10,10 +9,24 @@ from pathlib import Path
 
 if __package__:
     from .auto_merge_gate import SHA_RE, changed_paths, check_snapshot
-    from .prepare_github_review import ReviewPreparationError, build_github_review_payload, parse_changed_diff_lines
+    from .prepare_github_review import (
+        ReviewPreparationError,
+        build_github_review_payload,
+        diff_matches_metadata,
+        integrity_complete,
+        parse_changed_diff_lines,
+        strict_json_loads,
+    )
 else:
     from auto_merge_gate import SHA_RE, changed_paths, check_snapshot
-    from prepare_github_review import ReviewPreparationError, build_github_review_payload, parse_changed_diff_lines
+    from prepare_github_review import (
+        ReviewPreparationError,
+        build_github_review_payload,
+        diff_matches_metadata,
+        integrity_complete,
+        parse_changed_diff_lines,
+        strict_json_loads,
+    )
 
 
 class Verdict(str, Enum):
@@ -40,7 +53,11 @@ def evaluate(
     *, review: object, metadata: dict, snapshot: object, diff: str, manifest: bytes,
 ) -> Decision:
     """Evaluate only trusted workflow inputs. Model findings can hold, never prove a block."""
-    paths, live_files, special = git_changes(manifest)
+    try:
+        paths, live_files, special = git_changes(manifest)
+        diff_lines = parse_changed_diff_lines(diff)
+    except (TypeError, ValueError):
+        return human("The Git manifest or diff is invalid or incomplete.")
     files = snapshot.get("files") if isinstance(snapshot, dict) else None
     blockers = verified_defects(live_files, files if isinstance(files, dict) else {})
     if blockers:
@@ -50,23 +67,22 @@ def evaluate(
         return human("Changed files do not match the reviewed Git commits.")
     if special or not check_snapshot(snapshot, sorted(live_files)).passed:
         return human("Changed-file review coverage is incomplete.")
-    if not paths <= parse_changed_diff_lines(diff).keys():
-        return human("Changed-file review coverage is incomplete.")
-    if type(snapshot.get("omitted")) is not int or snapshot["omitted"] != 0:
-        return human("The review snapshot omitted context.")
-    if not isinstance(review, dict) or review.get("policy_review_complete") is not True:
+    if set(diff_lines) != paths or not diff_matches_metadata(diff_lines, metadata):
+        return human("The diff does not match the PR paths and line counts.")
+    if not isinstance(review, dict) or not integrity_complete(review):
         return human("The review did not attest to completed input and output validation.")
 
-    review_data = {key: value for key, value in review.items() if key != "policy_review_complete"}
     try:
-        _, skipped = build_github_review_payload(review_data, metadata, diff)
+        _, skipped = build_github_review_payload(review, metadata, diff)
     except ReviewPreparationError:
         return human("The review output is malformed.")
     if skipped:
         return human("The review contains findings that could not be validated.")
 
-    if any(item["severity"] in {"critical", "high"} for item in review_data["inline_findings"]):
+    if any(item["severity"] in {"critical", "high"} for item in review["inline_findings"]):
         return human("A serious model finding needs independent verification.")
+    if review.get("merge_recommendation") != "approve" or review.get("change_risk") != "low":
+        return human("Cobra did not issue a consistent approval for a low-risk change.")
     return Decision(Verdict.PASS, ("Configured checks passed for the analyzed change.",))
 
 
@@ -79,7 +95,12 @@ def git_changes(manifest: bytes) -> tuple[set[str], set[str], set[str]]:
     if entries.pop() or len(entries) % 2:
         raise ValueError("Truncated Git file manifest.")
     for header, name in zip(entries[::2], entries[1::2], strict=True):
-        old_mode, new_mode, _, _, status = header.split()
+        old_mode, new_mode, old_sha, new_sha, status = header.split()
+        if (
+            not old_mode.startswith(b":") or not SHA_RE.fullmatch(old_sha.decode("ascii"))
+            or not SHA_RE.fullmatch(new_sha.decode("ascii"))
+        ):
+            raise ValueError("Invalid Git file manifest header.")
         path = name.decode("utf-8")
         if not path or path in paths or status not in {b"A", b"D", b"M", b"T"}:
             raise ValueError("Invalid Git file manifest.")
@@ -135,7 +156,7 @@ def human(reason: str) -> Decision:
 
 def evaluate_files(args: argparse.Namespace) -> None:
     def load(path: Path) -> object:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return strict_json_loads(path.read_text(encoding="utf-8"))
 
     try:
         metadata = load(args.metadata)

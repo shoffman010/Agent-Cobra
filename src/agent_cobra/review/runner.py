@@ -52,6 +52,8 @@ def run_prepared_review(
     report = on_step if on_step is not None else LOGGER.info
     try:
         if review.tools is None:
+            if control is not None:
+                control.progress("model")
             report("No snapshot in request: single model call, no agent")
             answer = run_review(
                 client, model, review.messages, output_schema=schema, control=control,

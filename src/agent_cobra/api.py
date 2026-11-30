@@ -17,6 +17,7 @@ from httpx import HTTPError
 from ollama import Client, Message, ResponseError
 
 from .chat import MAX_REMOTE_MESSAGES, ollama_client
+from .monitor import serve_monitor
 from .review.jobs import JobControl, ReviewFailure, ReviewJobs
 from .review.request import (
     MAX_DEPENDENCIES_CHARS as MAX_DEPENDENCIES_CHARS,
@@ -59,7 +60,12 @@ def main() -> None:
     try:
         with HTTPServer(("127.0.0.1", 8080), partial(ReviewHandler, state)) as server:
             print("Cobra API listening on http://127.0.0.1:8080", flush=True)
-            server.serve_forever()
+            with serve_monitor(
+                state.jobs,
+                enabled=os.getenv("COBRA_MONITOR") == "1",
+                open_browser=os.getenv("COBRA_MONITOR_OPEN") == "1",
+            ):
+                server.serve_forever()
     finally:
         state.jobs.close()
 
@@ -114,7 +120,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def handle_review(self, review: PreparedReview) -> None:
         if self.path == REVIEW_JOBS_PATH:
-            job_id = self.state.jobs.submit(partial(self.state.run_background_review, review))
+            job_id = self.state.jobs.submit(
+                partial(self.state.run_background_review, review), pr_number=review.pr_number,
+            )
             if job_id is None:
                 self.send_error(503, "Review queue is full")
                 return

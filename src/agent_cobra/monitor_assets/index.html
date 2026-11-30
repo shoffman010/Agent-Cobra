@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cobra · Review monitor</title>
+  <link rel="stylesheet" href="/monitor.css">
+  <script src="/monitor.js" defer></script>
+</head>
+<body>
+  <main class="dashboard">
+    <header class="masthead">
+      <div>
+        <p class="brand"><span class="mark" aria-hidden="true">C</span> AGENT COBRA</p>
+        <h1>Review monitor</h1>
+      </div>
+      <div class="monitor-actions">
+        <p id="connection" class="connection" data-connected="false" role="status">
+          <span class="dot" aria-hidden="true"></span><span id="connection-label">Connecting</span>
+        </p>
+        <button id="pop-out" class="pop-out" type="button" hidden>Pop out <span aria-hidden="true">↗</span></button>
+      </div>
+    </header>
+
+    <section class="metrics" aria-label="Queue overview">
+      <article><h2>Review worker</h2><p id="worker">—</p></article>
+      <article><h2>Waiting in queue</h2><p id="waiting">—</p></article>
+      <article><h2>Recent reviews</h2><p id="recent-count">—</p></article>
+    </section>
+
+    <section class="panels" aria-label="Review activity">
+      <article class="panel jobs">
+        <h2>Jobs</h2>
+        <ul id="jobs" class="job-list"></ul>
+        <p id="waiting-for-job" class="empty">Waiting for a pull request review.</p>
+      </article>
+      <article class="panel activity">
+        <div class="activity-head">
+          <div><h2>Activity</h2><p id="selection" class="selection">No job selected</p></div>
+          <span id="elapsed" class="elapsed" hidden></span>
+        </div>
+        <ol id="events" class="timeline" aria-label="Job events"></ol>
+        <p id="waiting-for-events" class="empty">Queue and tool events will appear here as Cobra works.</p>
+      </article>
+    </section>
+  </main>
+</body>
+</html>

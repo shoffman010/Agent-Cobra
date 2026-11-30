@@ -1,4 +1,4 @@
-.PHONY: init serve tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
+.PHONY: init serve serve-monitor monitor tunnel chat init-ci install-ci review-local sandbox agent-demo test test-review clean
 
 BASE ?= HEAD~1
 HEAD ?= HEAD
@@ -20,6 +20,19 @@ init:
 
 serve:
 	@$(COBRA_SOURCE) $(COBRA_PYTHON) -m agent_cobra.api
+
+serve-monitor:
+	@COBRA_MONITOR=1 $(COBRA_SOURCE) $(COBRA_PYTHON) -m agent_cobra.api
+
+monitor:
+	@if curl --noproxy '*' -fsS --max-time 2 -o /dev/null http://127.0.0.1:8081/state 2>/dev/null; then \
+		$(COBRA_PYTHON_NO_ENV) -m webbrowser -n http://127.0.0.1:8081/; \
+	elif curl --noproxy '*' -sS --max-time 2 -o /dev/null http://127.0.0.1:8080/ 2>/dev/null; then \
+		printf '%s\n' 'Port 8080 already has a server. If it is Cobra, stop it with Ctrl+C and run make monitor again.' >&2; \
+		exit 1; \
+	else \
+		COBRA_MONITOR_OPEN=1 $(MAKE) --no-print-directory serve-monitor; \
+	fi
 
 tunnel:
 	$(call ensure_tool,cloudflared)

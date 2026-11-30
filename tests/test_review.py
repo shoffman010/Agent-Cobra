@@ -9,6 +9,7 @@ from ollama import ChatResponse, Message
 
 from agent_cobra import api
 from agent_cobra.review.jobs import JobControl, JobStopped
+from agent_cobra.review.trust import evidence_message, tool_evidence, unwrap
 from scripts import request_review
 
 
@@ -33,9 +34,17 @@ def test_review_sends_fixture_diff(monkeypatch, pr_payload, post_json):
     assert status == 200, body
     assert json.loads(body) == {"review": client.chat.return_value.message.content}
     client.chat.assert_called_once()
-    assert client.chat.call_args.kwargs["messages"][-1]["content"] == (
-        f"## Dependency code\n(none)\n\n## Diff to review\n{pr_payload['diff']}"
-    )
+    envelope = unwrap(client.chat.call_args.kwargs["messages"][-1]["content"])
+    assert envelope["source"] == "pull_request"
+    assert envelope["content"] == {"dependencies": "(none)", "diff": pr_payload["diff"]}
+
+
+# The single-round path checks the trust boundary too: a trusted system prompt first,
+# and repository data only inside evidence envelopes.
+LEGACY_MESSAGES = [
+    {"role": "system", "content": "Review the diff."},
+    {"role": "user", "content": evidence_message("pull_request", "diff --git a/app.py b/app.py")},
+]
 
 
 def tool_request(name, arguments):
@@ -52,7 +61,7 @@ def tool_request(name, arguments):
 def test_review_uses_caller_evidence(pr_payload):
     messages = [
         {"role": "system", "content": "Review the diff."},
-        {"role": "user", "content": pr_payload["diff"]},
+        {"role": "user", "content": evidence_message("pull_request", pr_payload["diff"])},
     ]
     client = Mock()
     request = tool_request("find_callers", {"symbol": "load_items"})
@@ -72,7 +81,8 @@ def test_review_uses_caller_evidence(pr_payload):
     assert second.kwargs["messages"] == [
         *messages,
         request,
-        Message(role="tool", tool_name="find_callers", content=caller),
+        Message(role="tool", tool_name="find_callers",
+                content=tool_evidence("find_callers", "ok", caller)),
     ]
     assert "tools" not in second.kwargs
     assert first.kwargs["options"] == second.kwargs["options"] == {"num_ctx": 32_768}
@@ -127,13 +137,14 @@ def test_review_rejects_invalid_tool_request(name, arguments):
     client.chat.side_effect = [ChatResponse(message=request), ChatResponse(message=final)]
     find_callers = Mock()
 
-    assert api.run_review(client, "test-model", [], find_callers=find_callers) == final
+    assert api.run_review(client, "test-model", LEGACY_MESSAGES, find_callers=find_callers) == final
 
     find_callers.assert_not_called()
     observation = client.chat.call_args.kwargs["messages"][-1]
     assert observation.role == "tool"
     assert observation.tool_name == name
-    assert "rejected" in observation.content
+    assert unwrap(observation.content)["status"] == "rejected"
+    assert "rejected" in unwrap(observation.content)["content"]
 
 
 def test_review_reports_missing_caller_context():
@@ -143,10 +154,10 @@ def test_review_reports_missing_caller_context():
     client.chat.side_effect = [ChatResponse(message=request), ChatResponse(message=final)]
     find_callers = Mock(return_value=None)
 
-    assert api.run_review(client, "test-model", [], find_callers=find_callers) == final
+    assert api.run_review(client, "test-model", LEGACY_MESSAGES, find_callers=find_callers) == final
 
     observation = client.chat.call_args.kwargs["messages"][-1]
-    assert observation.content == "No caller context available for load_items."
+    assert unwrap(observation.content)["content"] == "No caller context available for load_items."
 
 
 def test_review_rejects_oversized_tool_batch_before_lookup():

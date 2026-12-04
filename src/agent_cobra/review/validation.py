@@ -207,3 +207,8 @@ def _normalize_finding(
     normalized["line"] = line
     normalized["side"] = side
     return normalized
+
+def calculate_discount(price: float, discount_percent: float) -> float:
+    """Return the price after applying a percentage discount."""
+    discount = price * (discount_percent / 100)
+    return price - discount
